@@ -44,7 +44,8 @@ class DispatchLoopTest {
         var claim = new ClaimedDelivery("first", "owner");
         when(queueRepository.claimNext(5)).thenReturn(claim);
         when(deliveryHandler.routingTenant(claim)).thenReturn("tenant");
-        dispatchLoop.processNext();
+        when(queueRepository.enqueueForSend(claim, "tenant")).thenReturn(true);
+        assertThat(dispatchLoop.processNext()).isTrue();
         var ordered = inOrder(queueRepository);
         ordered.verify(queueRepository).enqueueForSend(claim, "tenant");
         ordered.verify(queueRepository).releaseOrderingLock(anyString());
@@ -52,23 +53,21 @@ class DispatchLoopTest {
     }
 
     @Test
-    void corruptIngressIsQuarantinedAndAnIdleSenderDoesNoWork() {
+    void corruptIngressIsQuarantinedBeforeDispatch() {
         var claim = new ClaimedDelivery("bad", "owner");
         when(queueRepository.claimNext(5)).thenReturn(claim);
         when(deliveryHandler.routingTenant(claim)).thenThrow(new CorruptDeliveryRecordException("bad", "invalid", null));
         dispatchLoop.processNext();
         verify(queueRepository).deadLetterCorruptOwned(eq(claim), anyLong(), isNull());
-        dispatchLoop.sendNext();
         verify(deliveryHandler, never()).handle(any());
     }
 
     @Test
     void processNext_claimsHandlesAndAcks() {
         ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
-        when(queueRepository.claimReady()).thenReturn(claim);
         when(queueRepository.ack(claim, TenantPosition.RELEASE)).thenReturn(true);
 
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
 
         verify(deliveryHandler).handle(claim);
         verify(queueRepository).ack(claim, TenantPosition.RELEASE);
@@ -77,10 +76,9 @@ class DispatchLoopTest {
     @Test
     void supersededClaimIsNotTreatedAsSuccessfullyAcknowledged() {
         ClaimedDelivery claim = new ClaimedDelivery("del-stale", "claim-stale");
-        when(queueRepository.claimReady()).thenReturn(claim);
         when(queueRepository.ack(claim, TenantPosition.RELEASE)).thenReturn(false);
 
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
 
         verify(deliveryHandler).handle(claim);
         verify(queueRepository).ack(claim, TenantPosition.RELEASE);
@@ -108,10 +106,9 @@ class DispatchLoopTest {
     @Test
     void processNext_handlerException_caughtAndNotAcked() {
         ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
-        when(queueRepository.claimReady()).thenReturn(claim);
         doThrow(new RuntimeException("handler error")).when(deliveryHandler).handle(claim);
 
-        assertThatThrownBy(dispatchLoop::sendNext).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> dispatchLoop.processClaim(claim)).isInstanceOf(RuntimeException.class);
 
         verify(queueRepository, never()).ack(any(), any());
     }
@@ -119,11 +116,10 @@ class DispatchLoopTest {
     @Test
     void corruptEventIsQuarantinedWithItsSourceId() {
         var claim = new ClaimedDelivery("del-1", "claim-1");
-        when(queueRepository.claimReady()).thenReturn(claim);
         doThrow(new io.runcycles.events.repository.EventRepository.CorruptEventRecordException("evt-1", null))
                 .when(deliveryHandler).handle(claim);
         when(queueRepository.deadLetterCorruptOwned(eq(claim), anyLong(), eq("evt-1"))).thenReturn(true);
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
         verify(metrics).recordDeliveryDeadLettered("corrupt_event");
         verify(queueRepository, never()).ack(any(), any());
     }
@@ -131,11 +127,10 @@ class DispatchLoopTest {
     @Test
     void expectedHandlerFailureIsDurablyDeferredWithoutQuarantine() {
         ClaimedDelivery claim = new ClaimedDelivery("del-wait", "claim-wait");
-        when(queueRepository.claimReady()).thenReturn(claim);
         doThrow(new RecoverableDeliveryException("missing_signing_secret", "not ready"))
                 .when(deliveryHandler).handle(claim);
 
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
 
         verify(queueRepository, never()).ack(any(), any());
         verify(queueRepository).deferOwned(claim);
@@ -146,13 +141,12 @@ class DispatchLoopTest {
     @Test
     void corruptRecordIsOwnerFencedAndQuarantinedOnce() {
         ClaimedDelivery claim = new ClaimedDelivery("del-corrupt", "claim-corrupt");
-        when(queueRepository.claimReady()).thenReturn(claim);
         doThrow(new CorruptDeliveryRecordException(
                 "del-corrupt", "stored delivery JSON is invalid", null))
                 .when(deliveryHandler).handle(claim);
         when(queueRepository.deadLetterCorruptOwned(eq(claim), anyLong(), isNull())).thenReturn(true);
 
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
 
         verify(queueRepository).deadLetterCorruptOwned(eq(claim), anyLong(), isNull());
         verify(queueRepository, never()).ack(any(), any());
@@ -162,13 +156,12 @@ class DispatchLoopTest {
     @Test
     void supersededCorruptRecordIsNotCountedAsQuarantined() {
         ClaimedDelivery claim = new ClaimedDelivery("del-corrupt", "claim-stale");
-        when(queueRepository.claimReady()).thenReturn(claim);
         doThrow(new CorruptDeliveryRecordException(
                 "del-corrupt", "stored delivery status is invalid", null))
                 .when(deliveryHandler).handle(claim);
         when(queueRepository.deadLetterCorruptOwned(eq(claim), anyLong(), isNull())).thenReturn(false);
 
-        dispatchLoop.sendNext();
+        dispatchLoop.processClaim(claim);
 
         verify(metrics, never()).recordDeliveryDeadLettered(anyString());
     }

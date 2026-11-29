@@ -126,6 +126,7 @@ REDIS_HOST=localhost REDIS_PORT=6379 WEBHOOK_SECRET_ENCRYPTION_KEY="" \
 | `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` | 180000 | Minimum age before an in-flight `dispatch:processing` delivery is considered stale and requeued. Startup requires it to exceed both `DISPATCH_ORDERING_LEASE_MS` and the pending-plus-HTTP timeout duration. |
 | `DISPATCH_PROCESSING_RECOVERY_INTERVAL_MS` | 30000 | Periodic stale-processing recovery interval; prevents quick-restart orphans from remaining stranded |
 | `DISPATCH_FAILED_MAX_LEN` | 10000 | Maximum newest corrupt-delivery quarantine entries retained in `dispatch:failed`. |
+| `DISPATCH_SEND_CONCURRENCY` | 4 | Maximum simultaneous tenant sends per replica. Each tenant has one eligible send across the fleet. |
 | `DISPATCH_ORDERING_LEASE_MS` | 120000 | Serializes ingress admission into tenant queues. Workers release it before sending HTTP. Keep above the configured claim and HTTP timeouts. |
 | `DISPATCH_ORDERING_CONTENTION_BACKOFF_MS` | 500 | Bounded randomized delay after a global dispatch-lease miss; prevents idle replicas from hammering Redis. |
 | `DISPATCH_EVENT_OUTBOX_POLL_INTERVAL_MS` / `DISPATCH_EVENT_OUTBOX_BATCH_SIZE` | 1000 / 25 | Poll interval and bounded batch for durable dispatcher-generated meta-events. |

@@ -403,22 +403,25 @@ public class DeliveryQueueRepository {
     }
 
     /** Transfer the sole ingress claim into its tenant FIFO before admitting another ID. */
-    public void enqueueForSend(ClaimedDelivery claim, String tenantId) {
+    public boolean enqueueForSend(ClaimedDelivery claim, String tenantId) {
         try (Jedis jedis = jedisPool.getResource()) {
-            jedis.eval("""
+            Object ready = jedis.eval("""
                     if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
+                    local ready = 0
                     if redis.call('HSETNX', KEYS[4], ARGV[1], KEYS[5]) == 1 then
                       if redis.call('RPUSH', KEYS[5], ARGV[1]) == 1 then
                         redis.call('LPUSH', KEYS[6], ARGV[1])
+                        ready = 1
                       end
                     end
                     redis.call('LREM', KEYS[1], 1, ARGV[1])
                     redis.call('ZREM', KEYS[2], ARGV[1])
                     redis.call('HDEL', KEYS[3], ARGV[1])
-                    return 1
+                    return ready
                     """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY,
                             SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY),
                     List.of(claim.deliveryId(), claim.claimToken()));
+            return Long.valueOf(1L).equals(ready);
         }
     }
 
@@ -508,6 +511,7 @@ public class DeliveryQueueRepository {
         String processingKey() { return stage == Stage.SEND ? SENDING_KEY : PROCESSING_KEY; }
 
         public ClaimedDelivery {
+            java.util.Objects.requireNonNull(stage, "delivery claim stage is required");
             if (deliveryId == null || deliveryId.isBlank()
                     || claimToken == null || claimToken.isBlank()) {
                 throw new IllegalArgumentException("delivery claim id and token are required");

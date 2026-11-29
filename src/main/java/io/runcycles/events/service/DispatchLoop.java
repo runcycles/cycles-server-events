@@ -14,7 +14,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 
@@ -76,17 +75,16 @@ public class DispatchLoop {
         this.contentionBackoffMs = contentionBackoffMs;
     }
 
-    @Scheduled(fixedDelayString = "${dispatch.loop.delay-ms:25}")
-    public void processNext() {
+    public boolean processNext() {
         long retryAt = nextOrderingAttemptNanos;
-        if (retryAt != 0 && retryAt - nanoTime.getAsLong() > 0) return;
+        if (retryAt != 0 && retryAt - nanoTime.getAsLong() > 0) return false;
         // A fresh token per invocation prevents an over-time invocation from
         // deleting a newer lease acquired by the same replica after expiry.
         String orderingOwner = UUID.randomUUID().toString();
         try {
             if (!queueRepository.tryAcquireOrderingLock(orderingOwner, orderingLeaseMs)) {
                 deferOrderingAttempt();
-                return;
+                return false;
             }
             nextOrderingAttemptNanos = 0;
             try {
@@ -95,7 +93,7 @@ public class DispatchLoop {
                     metrics.recordDeliveryDeadLettered("invalid_delivery_id");
                 } else if (outcome instanceof ClaimedDelivery claim) {
                     try {
-                        queueRepository.enqueueForSend(claim, deliveryHandler.routingTenant(claim));
+                        return queueRepository.enqueueForSend(claim, deliveryHandler.routingTenant(claim));
                     } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
                         quarantine(claim, corrupt);
                     }
@@ -112,15 +110,10 @@ public class DispatchLoop {
             LOG.error("Dispatch loop failed before ack: queue=dispatch:pending processing_queue=dispatch:processing timeout_seconds={} ordering_lease_ms={}",
                     timeoutSeconds, orderingLeaseMs, e);
         }
+        return false;
     }
 
-    @Scheduled(fixedDelayString = "${dispatch.loop.delay-ms:25}")
-    public void sendNext() {
-        ClaimedDelivery claim = queueRepository.claimReady();
-        if (claim != null) processClaim(claim);
-    }
-
-    private void processClaim(ClaimedDelivery claim) {
+    void processClaim(ClaimedDelivery claim) {
         TenantPosition position;
         try {
             position = deliveryHandler.handle(claim);

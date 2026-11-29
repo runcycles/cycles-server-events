@@ -23,6 +23,8 @@ services:
   load:
     build: .
     environment:
+      LOAD_TENANTS: ${LOAD_TENANTS:-8}
+      LOAD_HEALTHY_P95_LIMIT_MS: ${LOAD_HEALTHY_P95_LIMIT_MS:-0}
       LOAD_COUNT: ${LOAD_COUNT:-160}
       LOAD_RATE: ${LOAD_RATE:-20}
       LOAD_REPEATS: ${LOAD_REPEATS:-2}

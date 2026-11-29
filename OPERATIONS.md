@@ -460,8 +460,7 @@ Before starting the new workers, verify that their Redis ACL permits access to `
 
 The dispatcher claims work with `BLMOVE dispatch:pending -> dispatch:processing`.
 When Redis is unavailable, new deliveries sit in `dispatch:pending`; deliveries
-that were already claimed remain in `dispatch:processing` until ack or stale
-recovery.
+that were already claimed remain in ingress processing or the durable send queue until Redis becomes available.
 
 1. Confirm Redis health: `redis-cli PING`, check disk/memory on the
    Redis host.
@@ -474,7 +473,7 @@ recovery.
    delivery was in-flight, recovery moves `dispatch:processing` entries back
    to `dispatch:pending` only after `DISPATCH_PROCESSING_RECOVERY_IDLE_MS`.
    This avoids requeueing another live replica's active delivery during a
-   rolling deploy.
+   rolling deploy. Stale active sends are reissued under a new token at the head of their tenant queue.
 4. After recovery, expect a one-time spike on
    `cycles_webhook_delivery_stale_total` for any delivery whose
    `attempted_at` now exceeds `MAX_DELIVERY_AGE_MS` — silence the
@@ -617,6 +616,7 @@ don't fit.
 | `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` | `180000` | Minimum age before an in-flight delivery is requeued. It must exceed both `DISPATCH_ORDERING_LEASE_MS` and the configured pending-plus-HTTP timeout duration; startup rejects unsafe combinations. |
 | `DISPATCH_PROCESSING_RECOVERY_INTERVAL_MS` | `30000` | How often replicas recheck for stale in-flight deliveries. |
 | `DISPATCH_FAILED_MAX_LEN` | `10000` | Number of newest corrupt-delivery wrappers retained in `dispatch:failed`. Raise only with a Redis memory budget and alerting in place. |
+| `DISPATCH_SEND_CONCURRENCY` | 4 | Simultaneous HTTP sends per replica. Set to 1 for a single sender per replica. Redis limits each tenant to one active head across replicas. |
 | `DISPATCH_ORDERING_LEASE_MS` | `120000` | Lease for ordered admission into tenant queues. The sender runs independently. Keep above the configured claim and HTTP timeouts. |
 | `DISPATCH_ORDERING_CONTENTION_BACKOFF_MS` | `500` | Randomized half-to-full backoff after a global ordering-lease miss or Redis error. Raise if idle replicas create noticeable lease traffic. |
 | `DISPATCH_EVENT_OUTBOX_POLL_INTERVAL_MS` / `DISPATCH_EVENT_OUTBOX_BATCH_SIZE` | `1000` / `25` | Poll cadence and maximum durable dispatcher meta-event tasks considered per pass. |

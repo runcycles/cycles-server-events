@@ -33,20 +33,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/**
- * Composed test pinning the load-bearing recovered-processing call graph
- * end-to-end (not just the {@link DeliveryHandler} unit): a stale
- * {@code dispatch:processing} delivery is recovered back to
- * {@code dispatch:pending} by {@link DispatchRecovery}, then claimed by
- * {@link DispatchLoop} which invokes the REAL {@link DeliveryHandler}, where the
- * last-mile ownership boundary (#209) drops a concrete-tenant admin-only
- * delivery as terminal — never sent, never retried, and the loop still acks it.
- *
- * <p>The queue repository is mocked (its Redis Lua move-back is out of scope for
- * a unit-level composition); the point is that the recovered id flows through
- * the same {@code DispatchLoop → DeliveryHandler.handle()} path as an initial
- * delivery, so the boundary check placed inside {@code handle()} covers it.
- */
+/** A recovered send follows the same subscription ownership checks as an initial send. */
 @ExtendWith(MockitoExtension.class)
 class RecoveredDeliveryBoundaryTest {
 
@@ -82,11 +69,9 @@ class RecoveredDeliveryBoundaryTest {
     }
 
     @Test
-    void recoveredProcessing_backToPending_dispatchLoop_boundaryBlocksConcreteTenantAdminDelivery() {
-        // Recovery reports a stale delivery moved back to pending; the loop then
-        // claims that same id from pending.
-        when(queueRepository.recoverStaleProcessing(anyLong(), anyLong())).thenReturn(1L);
-        ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
+    void recoveredSenderChecksOwnershipBeforeSending() {
+        when(queueRepository.recoverStaleSends(anyLong())).thenReturn(1L);
+        var claim = new ClaimedDelivery("del-1", "claim-1", DeliveryQueueRepository.Stage.SEND);
         when(queueRepository.claimReady()).thenReturn(claim);
         when(queueRepository.ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE)).thenReturn(true);
         when(deliveryRepository.updateOwned(any(Delivery.class),
@@ -125,7 +110,12 @@ class RecoveredDeliveryBoundaryTest {
 
         // Startup recovery re-queues the stale delivery, then the loop runs it.
         recovery.recoverOnStartup();
-        dispatchLoop.sendNext();
+        var scheduler = new WebhookSendScheduler(queueRepository, dispatchLoop, 1);
+        try {
+            scheduler.sendReady();
+        } finally {
+            scheduler.close();
+        }
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");

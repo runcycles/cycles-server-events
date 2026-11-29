@@ -53,6 +53,10 @@ class WebhookDeliveryIntegrationTest {
 
     static HttpServer webhookServer;
     static int webhookPort;
+    static final java.util.concurrent.ExecutorService receiverThreads =
+            java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+    static final CountDownLatch slowEntered = new CountDownLatch(1);
+    static final CountDownLatch releaseSlow = new CountDownLatch(1);
     static final CopyOnWriteArrayList<Map<String, String>> receivedWebhooks = new CopyOnWriteArrayList<>();
     static CountDownLatch deliveryLatch;
 
@@ -94,6 +98,7 @@ class WebhookDeliveryIntegrationTest {
     static void startWebhookReceiver() throws Exception {
         webhookServer = HttpServer.create(new InetSocketAddress(0), 0);
         webhookPort = webhookServer.getAddress().getPort();
+        webhookServer.setExecutor(receiverThreads);
         webhookServer.createContext("/webhook", exchange -> {
             byte[] body = exchange.getRequestBody().readAllBytes();
             Map<String, String> captured = new HashMap<>();
@@ -108,6 +113,15 @@ class WebhookDeliveryIntegrationTest {
             captured.put("traceparent", exchange.getRequestHeaders().getFirst("traceparent"));
             captured.put("request_id", exchange.getRequestHeaders().getFirst("X-Request-Id"));
             receivedWebhooks.add(captured);
+            if (exchange.getRequestURI().getPath().equals("/webhook/hold")) {
+                slowEntered.countDown();
+                try {
+                    if (!releaseSlow.await(15, TimeUnit.SECONDS)) throw new java.io.IOException("hold timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.IOException(interrupted);
+                }
+            }
             if (exchange.getRequestURI().getPath().equals("/webhook/drop-reply")) {
                 exchange.close();
                 return;
@@ -125,6 +139,7 @@ class WebhookDeliveryIntegrationTest {
     @AfterAll
     static void stopWebhookReceiver() {
         if (webhookServer != null) webhookServer.stop(0);
+        receiverThreads.close();
     }
 
     @BeforeEach
@@ -405,6 +420,32 @@ class WebhookDeliveryIntegrationTest {
             assertThat(jedis.lindex("dispatch:failed", 0)).contains("invalid_delivery_id");
             assertThat(meterRegistry.get(CyclesMetrics.DELIVERY_DEAD_LETTERED)
                     .tag("reason", "invalid_delivery_id").counter().count()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @Order(10)
+    void healthyTenantFinishesWhileAnotherTenantWaitsForResponseHeaders() throws Exception {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String first = storeTenantDelivery(jedis, "slow-tenant", true);
+            String sameTenant = storeTenantDelivery(jedis, "slow-tenant", true);
+            String healthy = storeTenantDelivery(jedis, "healthy-tenant", true);
+            String subKey = "webhook:sub_" + first;
+            var sub = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(jedis.get(subKey));
+            sub.put("url", sub.get("url").asText() + "/hold");
+            jedis.set(subKey, sub.toString());
+            jedis.lpush("dispatch:pending", first, sameTenant, healthy);
+            try {
+                assertThat(slowEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                        .untilAsserted(() -> assertThat(jedis.get("delivery:" + healthy)).contains("\"status\":\"SUCCESS\""));
+                assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                        .containsExactlyInAnyOrder("evt_" + first, "evt_" + healthy);
+            } finally {
+                releaseSlow.countDown();
+            }
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + sameTenant)).contains("\"status\":\"SUCCESS\""));
         }
     }
 
