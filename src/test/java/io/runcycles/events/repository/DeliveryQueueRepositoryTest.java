@@ -38,6 +38,22 @@ class DeliveryQueueRepositoryTest {
     }
 
     @Test
+    void senderClaimsUseSeparateKeysAndRecoverIndependentlyOfIngress() {
+        var ingress = new ClaimedDelivery("del", "owner");
+        repository.enqueueForSend(ingress, null);
+        repository.enqueueForSend(ingress, "tenant");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn("del", null, 1L, 1L);
+        var send = repository.claimReady();
+        assertThat(send.stage()).isEqualTo(DeliveryQueueRepository.Stage.SEND);
+        assertThat(send.processingKey()).isEqualTo("dispatch:sending");
+        assertThat(send.ownerKey()).isEqualTo("dispatch:sending:claim_owner");
+        assertThat(send.timeKey()).isEqualTo("dispatch:sending:claimed_at");
+        assertThat(repository.claimReady()).isNull();
+        assertThat(repository.ack(send)).isTrue();
+        assertThat(repository.recoverStaleSends(1000)).isOne();
+    }
+
+    @Test
     void claimPending_movesDeliveryToProcessingAndReturnsDeliveryId() {
         when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
                 ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1".getBytes(UTF_8));
@@ -91,8 +107,8 @@ class DeliveryQueueRepositoryTest {
 
         verify(jedis).eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at",
-                        "dispatch:processing:claim_owner", "dispatch:ordering:members", "dispatch:pending")),
-                eq(List.of("del-1", "claim-1", "RELEASE")));
+                        "dispatch:processing:claim_owner", "dispatch:ordering:members", "dispatch:pending", "dispatch:send:members", "dispatch:send:ready")),
+                eq(List.of("del-1", "claim-1", "RELEASE", "ADMISSION")));
     }
 
     @Test
@@ -196,15 +212,15 @@ class DeliveryQueueRepositoryTest {
         verify(jedis, times(2)).eval(anyString(),
                 eq(List.of("dispatch:failed", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:processing:claim_owner",
-                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry")),
-                eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record")));
+                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready")),
+                eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record", "", "ADMISSION")));
     }
 
     @Test
     void corruptEventQuarantineIncludesTheEventId() {
         var claim = new ClaimedDelivery("del", "owner");
         when(jedis.eval(anyString(), anyList(),
-                eq(List.of("del", "owner", "500", "10000", "corrupt_event", "evt")))).thenReturn(1L);
+                eq(List.of("del", "owner", "500", "10000", "corrupt_event", "evt", "ADMISSION")))).thenReturn(1L);
         assertThat(repository.deadLetterCorruptOwned(claim, 500, "evt")).isTrue();
     }
 
@@ -274,20 +290,20 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void popRetryReady_withReadyItems() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")),
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")),
                 eq(List.of("1700000000000", "100"))))
                 .thenReturn(Arrays.asList("del-1", "del-2"));
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
 
         assertThat(result).containsExactly("del-1", "del-2");
-        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")),
+        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")),
                 eq(List.of("1700000000000", "100")));
     }
 
     @Test
     void popRetryReady_decodesBinaryLuaResults() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")), anyList()))
                 .thenReturn(Arrays.asList("del-1".getBytes(java.nio.charset.StandardCharsets.UTF_8), "del-2"));
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
@@ -297,13 +313,13 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void popRetryReady_noReadyItems() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")), anyList()))
                 .thenReturn(Collections.emptyList());
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
 
         assertThat(result).isEmpty();
-        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList());
+        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")), anyList());
     }
 
     @Test
@@ -311,7 +327,7 @@ class DeliveryQueueRepositoryTest {
         assertThat(repository.popRetryReady(1L, 0)).isEmpty();
         verify(jedis, never()).eval(anyString(), anyList(), anyList());
 
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner", "dispatch:sending:claim_owner")), anyList()))
                 .thenReturn("unexpected");
         assertThat(repository.popRetryReady(1L, 1)).isEmpty();
     }

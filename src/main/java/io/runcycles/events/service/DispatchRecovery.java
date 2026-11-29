@@ -57,7 +57,9 @@ public class DispatchRecovery {
 
     private void recover(String trigger) {
         try {
-            long recovered = queueRepository.recoverStaleProcessing(System.currentTimeMillis(), recoveryIdleMs);
+            long now = System.currentTimeMillis();
+            long recovered = queueRepository.recoverStaleProcessing(now, recoveryIdleMs)
+                    + queueRepository.recoverStaleSends(now - recoveryIdleMs);
             if (recovered > 0) {
                 LOG.warn("Recovered stale webhook deliveries back to pending: recovered={} idle_ms={} trigger={} processing_queue=dispatch:processing pending_queue=dispatch:pending",
                         recovered, recoveryIdleMs, trigger);

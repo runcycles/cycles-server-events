@@ -35,9 +35,15 @@ public class DeliveryRepository {
     private static final String UPDATE_OWNED_LUA = WRITE_OWNED_DELIVERY_LUA + "return 1";
 
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
-            DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + WRITE_OWNED_DELIVERY_LUA + """
+            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + WRITE_OWNED_DELIVERY_LUA + """
             redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
             if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
+            if ARGV[6] == 'SEND' then
+              redis.call('LREM', KEYS[6], 1, ARGV[2])
+              redis.call('ZREM', KEYS[7], ARGV[2])
+              redis.call('HDEL', KEYS[2], ARGV[2])
+              finish_send(KEYS[8], KEYS[9], ARGV[2])
+            end
             return 1
             """;
 
@@ -111,7 +117,7 @@ public class DeliveryRepository {
             String json = objectMapper.writeValueAsString(delivery);
             String key = "delivery:" + delivery.getDeliveryId();
             Object updated = jedis.eval(UPDATE_OWNED_LUA,
-                    java.util.List.of(key, DeliveryQueueRepository.PROCESSING_CLAIM_OWNER_KEY),
+                    java.util.List.of(key, claim.ownerKey()),
                     java.util.List.of(json, claim.deliveryId(), claim.claimToken()));
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
@@ -155,11 +161,12 @@ public class DeliveryRepository {
             String json = objectMapper.writeValueAsString(delivery);
             Object updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA,
                     java.util.List.of("delivery:" + delivery.getDeliveryId(),
-                            DeliveryQueueRepository.PROCESSING_CLAIM_OWNER_KEY,
+                            claim.ownerKey(),
                             DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
-                            DeliveryQueueRepository.PENDING_KEY),
+                            DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
+                            DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY),
                     java.util.List.of(json, claim.deliveryId(), claim.claimToken(),
-                            Long.toString(nextRetryAtMillis), requestDispatched ? "sent" : "unsent"));
+                            Long.toString(nextRetryAtMillis), requestDispatched ? "sent" : "unsent", claim.stage().name()));
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);

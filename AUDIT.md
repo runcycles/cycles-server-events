@@ -1,5 +1,24 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Ordered dispatch admission
+
+Admission resolves the tenant from the source event before releasing its ingress claim. Redis atomically transfers that claim into the tenant's send FIFO, publishes only the head and fences delivery state writes by send generation. Recovery reissues a stale head without disturbing active tenants. Retry commits and acknowledgements wake the next eligible head atomically.
+
+## 2026-11-28 — Webhook dispatch load test on v0.1.25.27
+
+The [load test](tools/README.md#webhook-dispatch-load-test) ran the published image, Redis 7 and an HTTP receiver on a private Docker Desktop network (Linux x86-64). Input was paced at 20 deliveries/s, round-robin across eight tenants. One receiver in the mixed workload waited 500 ms before responding. The seven other tenants form the latency sample in both workloads. Workers used the released dispatch settings, including the 25 ms loop delay. Each deployment warmed up before measurement.
+
+| Workers | Receiver workload | Completions/s | Healthy p95 enqueue to receipt | Drain after input stopped |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | All fast | 20.07 | 5.5–6.8 ms | 0.02 s |
+| 1 | One slow tenant | 10.48–10.54 | 6.95–7.04 s | 7.22–7.31 s |
+| 2 | All fast | 20.07 | 6.2–7.5 ms | 0.02 s |
+| 2 | One slow tenant | 10.71–10.86 | 6.62–6.69 s | 6.78–6.99 s |
+
+Each row covers two 160-delivery trials. The fast runs kept up with the offered load. In mixed runs the backlog grew with both replica counts. The worker holds the fleet-wide ordering lease through the HTTP send, so adding a replica still leaves healthy tenants waiting for slow responses.
+
+In a longer one-worker run (`LOAD_COUNT=1200`, `LOAD_REPEATS=1`), each scenario received 60 seconds of input at 20 deliveries/s. The fast baseline completed 20.01/s with 5.9 ms healthy p95. The mixed scenario completed 10.56/s with 51.22 s healthy p95 and 53.33 s healthy p99. When input stopped, 567 requests had yet to reach the receiver, and the run took another 53.64 s to drain. All 3,680 measured deliveries across the short and sustained trials reached Redis `SUCCESS` on their first attempt, with one receipt each and correct order within every tenant.
+
 ## 2026-11-28 — Delivery and evidence worker review
 
 A webhook completes when the receiver returns its final HTTP status. The worker closes

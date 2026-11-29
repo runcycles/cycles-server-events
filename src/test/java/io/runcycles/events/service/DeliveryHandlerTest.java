@@ -70,6 +70,23 @@ class DeliveryHandlerTest {
         // stub a violation reason to exercise the blocked path.
     }
 
+    @Test
+    void routesUsingTheSourceEventAndHandlesDeletedRecords() {
+        var claim = new ClaimedDelivery("del-1", "owner");
+        assertThat(handler.routingTenant(claim)).isNull();
+        when(deliveryRepository.findById("del-1")).thenReturn(pendingDelivery());
+        assertThat(handler.routingTenant(claim)).isNull();
+        var event = testEvent();
+        when(eventRepository.findById("evt-1")).thenReturn(event);
+        assertThat(handler.routingTenant(claim)).isEqualTo(event.getTenantId());
+        for (var terminal : List.of(DeliveryStatus.SUCCESS, DeliveryStatus.FAILED)) {
+            Delivery row = pendingDelivery();
+            row.setStatus(terminal);
+            when(deliveryRepository.findById("del-1")).thenReturn(row);
+            assertThat(handler.routingTenant(claim)).isNull();
+        }
+    }
+
     private double counter(String name, String... tags) {
         io.micrometer.core.instrument.Counter c = registry.find(name).tags(tags).counter();
         return c == null ? 0.0 : c.count();

@@ -73,7 +73,6 @@ class RecoveredDeliveryBoundaryTest {
                 urlGuard, 86400000L);
         dispatchLoop = new DispatchLoop(queueRepository, handler, metrics,
                 5, 120_000L, 30, 500, System::nanoTime);
-        when(queueRepository.tryAcquireOrderingLock(anyString(), anyLong())).thenReturn(true);
         recovery = new DispatchRecovery(queueRepository, 180_000L, 120_000L, 5, 30);
     }
 
@@ -88,7 +87,7 @@ class RecoveredDeliveryBoundaryTest {
         // claims that same id from pending.
         when(queueRepository.recoverStaleProcessing(anyLong(), anyLong())).thenReturn(1L);
         ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
-        when(queueRepository.claimNext(5)).thenReturn(claim);
+        when(queueRepository.claimReady()).thenReturn(claim);
         when(queueRepository.ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE)).thenReturn(true);
         when(deliveryRepository.updateOwned(any(Delivery.class),
                 org.mockito.ArgumentMatchers.eq(claim))).thenReturn(true);
@@ -126,7 +125,7 @@ class RecoveredDeliveryBoundaryTest {
 
         // Startup recovery re-queues the stale delivery, then the loop runs it.
         recovery.recoverOnStartup();
-        dispatchLoop.processNext();
+        dispatchLoop.sendNext();
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");

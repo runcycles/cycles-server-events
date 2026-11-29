@@ -61,6 +61,38 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void independentTenantsCanBeClaimedWhileACrashedHeadKeepsItsPosition() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (Jedis jedis = pool.getResource()) {
+            for (String id : List.of("lane-a1", "lane-a2", "lane-b1", "lane-c1")) {
+                jedis.lpush("dispatch:pending", id);
+                var ingress = queue.claimPending(1);
+                queue.enqueueForSend(ingress, id.substring(0, 6));
+                queue.enqueueForSend(ingress, "wrong-tenant"); // late admission replay
+            }
+            var a = queue.claimReady();
+            var b = queue.claimReady();
+            assertThat(a.deliveryId()).isEqualTo("lane-a1");
+            assertThat(b.deliveryId()).isEqualTo("lane-b1");
+            jedis.zadd("dispatch:sending:claimed_at", 1, a.deliveryId());
+            assertThat(queue.recoverStaleSends(1)).isOne();
+            var c = queue.claimReady();
+            assertThat(c.deliveryId()).isEqualTo("lane-c1");
+            var replacement = queue.claimReady();
+            assertThat(replacement.deliveryId()).isEqualTo(a.deliveryId());
+            assertThat(queue.ack(a)).isFalse();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.ack(replacement)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(follower.deliveryId()).isEqualTo("lane-a2");
+            assertThat(queue.ack(follower)).isTrue();
+            assertThat(queue.ack(b)).isTrue();
+            assertThat(queue.ack(c)).isTrue();
+            assertThat(jedis.exists("dispatch:send:members", "dispatch:sending", "dispatch:send:ready")).isZero();
+        }
+    }
+
+    @Test
     void concurrentFailuresAreNeverLostAndDisableExactlyOnce() throws Exception {
         SubscriptionRepository repository = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
         int calls = 50;
