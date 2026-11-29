@@ -21,6 +21,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -283,6 +286,69 @@ class WebhookTransportTest {
     }
 
     @Test
+    @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+    void invalidCustomHeaderKeepsItsValueOutOfDiagnostics(org.springframework.boot.test.system.CapturedOutput output) {
+        Subscription sub = testSubscription("/headers");
+        sub.setHeaders(Map.of("Authorization", "private-value\n"));
+        TransportResult result = transport.deliver(testEvent(), sub, null, null);
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.wasDispatched()).isFalse();
+        assertThat(result.getErrorMessage()).isEqualTo("Invalid custom webhook header: Authorization");
+        assertThat(output.getAll()).contains("Invalid custom webhook header: Authorization")
+                .doesNotContain("private-value");
+    }
+
+    @Test
+    void missingResponseHeadersTimeOut() {
+        var release = new CountDownLatch(1);
+        server.createContext("/no-headers", exchange -> {
+            try (exchange) {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var shortDeadline = new WebhookTransport(objectMapper, payloadSigner, traceContext, 1, 1, null);
+        try {
+            var result = shortDeadline.deliver(testEvent(), testSubscription("/no-headers"), null, null);
+            assertThat(result.getStatusCode()).isZero();
+            assertThat(result.getErrorMessage()).isEqualTo("Webhook response timed out");
+            assertThat(result.wasDispatched()).isTrue();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {200, 503})
+    void finalStatusIsAvailableWhileResponseBodyIsStalled(int status) throws Exception {
+        var releaseBody = new CountDownLatch(1);
+        var headersSent = new CountDownLatch(1);
+        server.createContext("/slow-body", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(status, 2);
+                headersSent.countDown();
+                releaseBody.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        var shortDeadline = new WebhookTransport(objectMapper, payloadSigner, traceContext, 1, 1, null);
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var result = executor.submit(() -> shortDeadline.deliver(
+                    testEvent(), testSubscription("/slow-body"), null, null));
+            try {
+                assertThat(headersSent.await(3, TimeUnit.SECONDS)).isTrue();
+                var delivery = result.get(3, TimeUnit.SECONDS);
+                assertThat(delivery.getStatusCode()).isEqualTo(status);
+                assertThat(delivery.isSuccess()).isEqualTo(status == 200);
+            } finally {
+                releaseBody.countDown();
+            }
+        }
+    }
+
+    @Test
     void deliver_connectionRefused() {
         Subscription sub = Subscription.builder()
                 .subscriptionId("sub-1")
@@ -294,6 +360,7 @@ class WebhookTransportTest {
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isEqualTo(0);
+        assertThat(result.wasDispatched()).isFalse();
         // Error message may be null or contain connection error details depending on JDK
         assertThat(result.getLatencyMs()).isGreaterThanOrEqualTo(0);
     }

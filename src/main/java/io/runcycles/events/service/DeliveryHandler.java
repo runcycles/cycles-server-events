@@ -16,6 +16,7 @@ import io.runcycles.events.model.Subscription;
 import io.runcycles.events.model.WebhookStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
+import io.runcycles.events.repository.DeliveryQueueRepository.TenantPosition;
 import io.runcycles.events.repository.DeliveryRepository;
 import io.runcycles.events.repository.EventRepository;
 import io.runcycles.events.repository.SubscriptionRepository;
@@ -30,6 +31,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -82,13 +84,13 @@ public class DeliveryHandler {
         this.maxDeliveryAgeMs = maxDeliveryAgeMs;
     }
 
-    public void handle(ClaimedDelivery claim) {
+    public TenantPosition handle(ClaimedDelivery claim) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
         String deliveryId = claim.deliveryId();
         Delivery delivery = deliveryRepository.findById(deliveryId);
         if (delivery == null) {
             LOG.warn("Webhook delivery not found: delivery_id={}", safe(deliveryId));
-            return;
+            return TenantPosition.RELEASE;
         }
 
         DeliveryStatus status = delivery.getStatus();
@@ -96,23 +98,18 @@ public class DeliveryHandler {
             LOG.debug("Webhook delivery skipped because status is terminal or in-flight: delivery_id={} status={} event_id={} subscription_id={} trace_id={}",
                     safe(deliveryId), status, safe(delivery.getEventId()), safe(delivery.getSubscriptionId()),
                     safe(delivery.getTraceId()));
-            return;
+            return TenantPosition.RELEASE;
         }
 
         // Skip stale deliveries (e.g., after prolonged outage)
         Instant attemptedAt = delivery.getAttemptedAt();
-        if (attemptedAt == null) {
-            LOG.warn("Webhook delivery has null attempted_at; treating as fresh: delivery_id={} event_id={} event_type={} subscription_id={} trace_id={}",
-                    safe(deliveryId), safe(delivery.getEventId()), safe(delivery.getEventType()),
-                    safe(delivery.getSubscriptionId()), safe(delivery.getTraceId()));
-            attemptedAt = Instant.now();
-        }
-        long ageMs = System.currentTimeMillis() - attemptedAt.toEpochMilli();
-        if (ageMs > maxDeliveryAgeMs) {
-            markFailed(claim, delivery, "Delivery expired: " + (ageMs / 3600000)
+        Instant now = Instant.now();
+        if (attemptedAt.isBefore(now.minusMillis(maxDeliveryAgeMs))) {
+            long ageHours = Duration.between(attemptedAt, now).toHours();
+            markFailed(claim, delivery, "Delivery expired: " + ageHours
                             + "h old (max " + (maxDeliveryAgeMs / 3600000) + "h)",
                     () -> metrics.recordDeliveryStale(null)); // tenant unknown
-            return;
+            return TenantPosition.RELEASE;
         }
 
         // A crash after persisting RETRYING but before adding/acking the retry
@@ -125,7 +122,8 @@ public class DeliveryHandler {
                         safe(deliveryId), safe(delivery.getEventId()), safe(delivery.getSubscriptionId()),
                         delivery.getNextRetryAt(), safe(delivery.getTraceId()));
             }
-            return;
+            return delivery.getResponseStatus() != null && delivery.getResponseStatus() > 0
+                    ? TenantPosition.RELEASE : TenantPosition.RETAIN;
         }
 
         Event event = eventRepository.findById(delivery.getEventId());
@@ -136,7 +134,11 @@ public class DeliveryHandler {
             markFailed(claim, delivery, "Event not found: " + delivery.getEventId(),
                     () -> metrics.recordDeliveryFailure(
                             null, delivery.getEventType(), REASON_EVENT_NOT_FOUND, 0));
-            return;
+            return TenantPosition.RELEASE;
+        }
+
+        if (queueRepository.waitForTenantPredecessor(claim, event.getTenantId(), delivery)) {
+            return TenantPosition.RETAIN;
         }
 
         // Persist correlation on every terminal path that has an authoritative
@@ -156,7 +158,7 @@ public class DeliveryHandler {
             markFailed(claim, delivery, "Subscription not found",
                     () -> metrics.recordDeliveryFailure(null, delivery.getEventType(),
                             REASON_SUBSCRIPTION_NOT_FOUND, 0));
-            return;
+            return TenantPosition.RELEASE;
         }
         if (sub.getStatus() != WebhookStatus.ACTIVE) {
             LOG.warn("Webhook delivery skipped because subscription is inactive: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} status={} trace_id={}",
@@ -166,7 +168,7 @@ public class DeliveryHandler {
             markFailed(claim, delivery, "Subscription not active: " + sub.getStatus(),
                     () -> metrics.recordDeliveryFailure(sub.getTenantId(), delivery.getEventType(),
                             REASON_SUBSCRIPTION_INACTIVE, 0));
-            return;
+            return TenantPosition.RELEASE;
         }
 
         // Last-mile webhook ownership boundary (governance WEBHOOK SUBSCRIPTION
@@ -196,7 +198,7 @@ public class DeliveryHandler {
                             + "concrete-tenant subscription cannot receive admin-only event",
                     () -> metrics.recordDeliveryBoundarySkipped(sub.getTenantId(),
                             event.getEventType(), event.getCategory()));
-            return;
+            return TenantPosition.RELEASE;
         }
 
         // Delivery-time SSRF guard: re-validate the target URL against the
@@ -206,13 +208,14 @@ public class DeliveryHandler {
         // never contacted, so this says nothing about its health — and a
         // config tightening must not auto-disable subscriptions as a side
         // effect). An INDETERMINATE config (Redis read/parse failure inside
-        // the guard) is NOT a violation: rethrow so the delivery stays
-        // un-acked in dispatch:processing and the stale-processing recovery
-        // retries it — a transient config blip must never permanently drop
-        // a valid delivery.
+        // the guard) defers the claim until the policy can be checked again.
         String violation;
         try {
             violation = urlGuard.check(sub.getUrl());
+        } catch (WebhookUrlGuard.HostResolutionException unresolved) {
+            recordAttempt(delivery, sub);
+            return handleFailure(claim, delivery, sub, event,
+                    TransportResult.builder().latencyMs(-1).errorMessage(unresolved.getMessage()).build());
         } catch (RuntimeException configIndeterminate) {
             metrics.recordSecurityConfigIndeterminate();
             LOG.warn("Webhook security config indeterminate; leaving delivery for retry: delivery_id={} event_id={} subscription_id={} tenant_id={} trace_id={}",
@@ -230,7 +233,7 @@ public class DeliveryHandler {
                     "Delivery blocked by webhook security policy: " + violation,
                     () -> metrics.recordDeliveryFailure(sub.getTenantId(), delivery.getEventType(),
                             REASON_SSRF_BLOCKED, 0));
-            return;
+            return TenantPosition.RELEASE;
         }
 
         String secret = subscriptionRepository.getSigningSecret(delivery.getSubscriptionId());
@@ -245,15 +248,19 @@ public class DeliveryHandler {
                     "missing_signing_secret", "Webhook signing secret is not yet available");
         }
 
-        delivery.setAttempts(delivery.getAttempts() != null ? delivery.getAttempts() + 1 : 1);
-        metrics.recordDeliveryAttempt(sub.getTenantId(), delivery.getEventType());
+        recordAttempt(delivery, sub);
         TransportResult result = transport.deliver(event, sub, secret, delivery);
 
         if (result.isSuccess()) {
             handleSuccess(claim, delivery, sub, result);
-        } else {
-            handleFailure(claim, delivery, sub, event, result);
+            return TenantPosition.RELEASE;
         }
+        return handleFailure(claim, delivery, sub, event, result);
+    }
+
+    private void recordAttempt(Delivery delivery, Subscription sub) {
+        delivery.setAttempts(delivery.getAttempts() != null ? delivery.getAttempts() + 1 : 1);
+        metrics.recordDeliveryAttempt(sub.getTenantId(), delivery.getEventType());
     }
 
     private void handleSuccess(ClaimedDelivery claim, Delivery delivery, Subscription sub,
@@ -300,7 +307,7 @@ public class DeliveryHandler {
                 result.getLatencyMs(), delivery.getAttempts(), safe(delivery.getTraceId()));
     }
 
-    private void handleFailure(ClaimedDelivery claim, Delivery delivery, Subscription sub,
+    private TenantPosition handleFailure(ClaimedDelivery claim, Delivery delivery, Subscription sub,
                                Event event, TransportResult result) {
         RetryPolicy policy = sub.getRetryPolicy() != null ? sub.getRetryPolicy() : RetryPolicy.builder().build();
         int maxRetries = policy.getMaxRetries() != null ? policy.getMaxRetries() : 5;
@@ -340,7 +347,7 @@ public class DeliveryHandler {
                 delivery.setNextRetryAt(originalNextRetryAt);
                 throw transactionFailure;
             }
-            if (!update.applied()) return;
+            if (!update.applied()) return TenantPosition.RELEASE;
             metrics.recordDeliveryFailure(sub.getTenantId(), delivery.getEventType(), reason,
                     result.getLatencyMs());
             if (update.disabledNow()) {
@@ -356,7 +363,7 @@ public class DeliveryHandler {
             }
             logPermanentFailure(delivery, result.getErrorMessage());
             publishOutboxed(failureTask);
-            return;
+            return TenantPosition.RELEASE;
         }
 
         // Schedule retry with exponential backoff
@@ -367,12 +374,12 @@ public class DeliveryHandler {
         long nextRetryAt = System.currentTimeMillis() + delay;
 
         delivery.setStatus(DeliveryStatus.RETRYING);
-        delivery.setResponseStatus(result.getStatusCode());
-        delivery.setResponseTimeMs(result.getLatencyMs());
+        delivery.setResponseStatus(result.getStatusCode() > 0 ? result.getStatusCode() : null);
+        delivery.setResponseTimeMs(result.getLatencyMs() >= 0 ? result.getLatencyMs() : null);
         delivery.setErrorMessage(result.getErrorMessage());
         delivery.setNextRetryAt(Instant.ofEpochMilli(nextRetryAt));
-        if (!deliveryRepository.updateOwnedAndScheduleRetry(delivery, claim, nextRetryAt)) {
-            return;
+        if (!deliveryRepository.updateOwnedAndScheduleRetry(delivery, claim, nextRetryAt, result.wasDispatched())) {
+            return TenantPosition.RELEASE;
         }
 
         metrics.recordDeliveryFailure(sub.getTenantId(), delivery.getEventType(), reason,
@@ -383,6 +390,9 @@ public class DeliveryHandler {
                 safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(delivery.getEventType()), safe(sub.getSubscriptionId()),
                 safe(sub.getTenantId()), result.getStatusCode(), delivery.getAttempts(), maxRetries,
                 delivery.getNextRetryAt(), result.getLatencyMs(), safe(delivery.getTraceId()), safe(reason));
+        // The retry transaction releases dispatched attempts. An unsent head
+        // must retain its position when we remove the processing claim.
+        return TenantPosition.RETAIN;
     }
 
     private void markFailed(ClaimedDelivery claim, Delivery delivery, String errorMessage,
@@ -502,7 +512,7 @@ public class DeliveryHandler {
         return REASON_TRANSPORT_ERROR;
     }
 
-    /** Expected fail-closed wait state that must retain the processing claim without ERROR noise. */
+    /** A pre-send dependency is unavailable. The dispatcher defers this claim for retry. */
     public static final class RecoverableDeliveryException extends IllegalStateException {
         private final String reason;
 

@@ -129,10 +129,19 @@ public class EvidenceQueueConsumer {
      *  timeout. The record stays in processing until {@link #ack}, so a crash
      *  before ack is recoverable. */
     public ClaimedEvidence claim(int timeoutSeconds) {
+        return moveAndClaim(timeoutSeconds, true);
+    }
+
+    public ClaimedEvidence claimReady() {
+        return moveAndClaim(0, false);
+    }
+
+    private ClaimedEvidence moveAndClaim(int timeoutSeconds, boolean blocking) {
         String claimToken = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
-            String record = jedis.blmove(pendingKey, processingKey,
-                    ListDirection.RIGHT, ListDirection.LEFT, timeoutSeconds);
+            String record = blocking
+                    ? jedis.blmove(pendingKey, processingKey, ListDirection.RIGHT, ListDirection.LEFT, timeoutSeconds)
+                    : jedis.lmove(pendingKey, processingKey, ListDirection.RIGHT, ListDirection.LEFT);
             if (record == null) {
                 return null;
             }

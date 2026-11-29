@@ -2,7 +2,10 @@ package io.runcycles.events.repository;
 
 import static io.runcycles.events.logging.LogSanitizer.safe;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import io.runcycles.events.model.DispatcherEventTask;
 import io.runcycles.events.model.Event;
 import org.slf4j.Logger;
@@ -11,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisDataException;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -79,6 +83,7 @@ public class EventRepository {
 
     private final JedisPool jedisPool;
     private final ObjectMapper objectMapper;
+    private final ObjectReader eventReader;
 
     @Value("${events.retention.event-ttl-days:90}")
     private int eventTtlDays;
@@ -86,6 +91,7 @@ public class EventRepository {
     public EventRepository(JedisPool jedisPool, ObjectMapper objectMapper) {
         this.jedisPool = jedisPool;
         this.objectMapper = objectMapper;
+        this.eventReader = objectMapper.readerFor(Event.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     public void save(Event event) {
@@ -216,13 +222,40 @@ public class EventRepository {
     }
 
     public Event findById(String eventId) {
+        String data;
         try (Jedis jedis = jedisPool.getResource()) {
-            String data = jedis.get("event:" + eventId);
-            if (data == null) return null;
-            return objectMapper.readValue(data, Event.class);
+            data = jedis.get("event:" + eventId);
+        } catch (JedisDataException redisError) {
+            if (redisError.getMessage().startsWith("WRONGTYPE")) {
+                throw new CorruptEventRecordException(eventId, redisError);
+            }
+            throw redisError;
         } catch (Exception e) {
             LOG.error("Failed to read event: event_id={}", safe(eventId), e);
             throw new IllegalStateException("Failed to read event", e);
+        }
+        if (data == null) return null;
+        try {
+            Event event = eventReader.readValue(data);
+            if (event == null || !eventId.equals(event.getEventId())) {
+                throw new CorruptEventRecordException(eventId, null);
+            }
+            return event;
+        } catch (JsonProcessingException invalid) {
+            throw new CorruptEventRecordException(eventId, invalid);
+        }
+    }
+
+    public static final class CorruptEventRecordException extends IllegalStateException {
+        private final String eventId;
+
+        public CorruptEventRecordException(String eventId, Throwable cause) {
+            super("stored event record is invalid", cause);
+            this.eventId = eventId;
+        }
+
+        public String eventId() {
+            return eventId;
         }
     }
 

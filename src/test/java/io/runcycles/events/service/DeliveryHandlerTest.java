@@ -55,7 +55,7 @@ class DeliveryHandlerTest {
         lenient().when(deliveryRepository.updateOwned(any(Delivery.class), any(ClaimedDelivery.class)))
                 .thenReturn(true);
         lenient().when(deliveryRepository.updateOwnedAndScheduleRetry(
-                any(Delivery.class), any(ClaimedDelivery.class), anyLong())).thenReturn(true);
+                any(Delivery.class), any(ClaimedDelivery.class), anyLong(), anyBoolean())).thenReturn(true);
         lenient().when(queueRepository.scheduleRetryOwned(any(ClaimedDelivery.class), anyLong()))
                 .thenReturn(true);
         lenient().when(subscriptionRepository.finalizeDeliverySuccess(
@@ -82,6 +82,7 @@ class DeliveryHandlerTest {
                 .eventId("evt-1")
                 .eventType("tenant.created")
                 .status(DeliveryStatus.PENDING)
+                .attemptedAt(Instant.now())
                 .attempts(0)
                 .build();
     }
@@ -120,6 +121,18 @@ class DeliveryHandlerTest {
     }
 
     @Test
+    void parkedTenantFollowerWaitsBeforeSubscriptionLookupAndTransport() {
+        var claim = claimed("del-1");
+        when(deliveryRepository.findById("del-1")).thenReturn(pendingDelivery());
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(queueRepository.waitForTenantPredecessor(eq(claim), eq("t-1"), any())).thenReturn(true);
+
+        handler.handle(claim);
+
+        verifyNoInteractions(subscriptionRepository, transport);
+    }
+
+    @Test
     void supersededSuccessIsNotCounted() {
         Delivery delivery = pendingDelivery();
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
@@ -149,7 +162,7 @@ class DeliveryHandlerTest {
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
         when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
-        when(deliveryRepository.updateOwnedAndScheduleRetry(any(), any(), anyLong()))
+        when(deliveryRepository.updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean()))
                 .thenReturn(false);
 
         handler.handle(claimed("del-1"));
@@ -233,16 +246,21 @@ class DeliveryHandlerTest {
         return new ClaimedDelivery(deliveryId, "claim-token");
     }
 
-    @Test
-    void handle_recoveredRetryBeforeBackoffRestoresScheduleWithoutSending() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 503})
+    void handle_recoveredRetryBeforeBackoffRestoresScheduleWithoutSending(Integer responseStatus) {
         Delivery delivery = pendingDelivery();
         delivery.setStatus(DeliveryStatus.RETRYING);
         delivery.setAttempts(2);
+        delivery.setResponseStatus(responseStatus);
         delivery.setNextRetryAt(Instant.now().plusSeconds(60));
         long retryAt = delivery.getNextRetryAt().toEpochMilli();
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
 
-        handler.handle(claimed("del-1"));
+        var position = handler.handle(claimed("del-1"));
+        assertThat(position).isEqualTo(responseStatus != null && responseStatus > 0
+                ? DeliveryQueueRepository.TenantPosition.RELEASE : DeliveryQueueRepository.TenantPosition.RETAIN);
 
         verify(queueRepository).scheduleRetryOwned(claimed("del-1"), retryAt);
         verify(eventRepository, never()).findById(anyString());
@@ -388,7 +406,7 @@ class DeliveryHandlerTest {
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
         assertThat(delivery.getAttempts()).isEqualTo(1);
         assertThat(delivery.getNextRetryAt()).isNotNull();
-        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong());
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong(), anyBoolean());
     }
 
     @Test
@@ -413,7 +431,7 @@ class DeliveryHandlerTest {
 
         // After increment: attempts=3, delay = 1000 * 2^(3-1) = 4000
         ArgumentCaptor<Long> captor = ArgumentCaptor.forClass(Long.class);
-        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), captor.capture());
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), captor.capture(), anyBoolean());
         long scheduledAt = captor.getValue();
         long now = System.currentTimeMillis();
         // delay should be ~4000ms (1000 * 2^2)
@@ -441,7 +459,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         ArgumentCaptor<Long> captor = ArgumentCaptor.forClass(Long.class);
-        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), captor.capture());
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), captor.capture(), anyBoolean());
         long scheduledAt = captor.getValue();
         long now = System.currentTimeMillis();
         // delay capped at maxDelayMs=5000
@@ -469,7 +487,7 @@ class DeliveryHandlerTest {
         assertThat(delivery.getResponseStatus()).isEqualTo(500);
         assertThat(delivery.getResponseTimeMs()).isEqualTo(100);
         assertThat(delivery.getNextRetryAt()).isNull();
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
     }
 
     @Test
@@ -486,7 +504,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
-        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong());
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong(), anyBoolean());
     }
 
     // --- Auto-disable ---
@@ -1101,7 +1119,7 @@ class DeliveryHandlerTest {
         verify(deliveryRepository).updateOwned(eq(delivery), eq(claimed("del-1")));
         // Never contacted the endpoint, never scheduled a retry
         verify(transport, never()).deliver(any(), any(), any(), any());
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         // Policy block says nothing about endpoint health — no consecutive-failure
         // increment, no auto-disable side effect from a config tightening.
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
@@ -1134,10 +1152,31 @@ class DeliveryHandlerTest {
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.PENDING);
         verify(deliveryRepository, never()).updateOwned(any(), any());
         verify(transport, never()).deliver(any(), any(), any(), any());
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
                 anyString(), any(), any(), any(), anyInt(), any(), any());
         assertThat(counter(CyclesMetrics.SECURITY_CONFIG_INDETERMINATE)).isEqualTo(1.0);
+    }
+
+    @Test
+    void unresolvedHostUsesSubscriptionBackoffWithoutSending() {
+        Delivery delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        Subscription sub = activeSubscription();
+        when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
+        when(urlGuard.check(sub.getUrl())).thenThrow(new WebhookUrlGuard.HostResolutionException(
+                new java.net.UnknownHostException()));
+
+        handler.handle(claimed("del-1"));
+
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
+        assertThat(delivery.getAttempts()).isEqualTo(1);
+        assertThat(delivery.getResponseStatus()).isNull();
+        assertThat(delivery.getResponseTimeMs()).isNull();
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(
+                delivery, claimed("del-1"), delivery.getNextRetryAt().toEpochMilli(), false);
+        verifyNoInteractions(transport);
     }
 
     @Test
@@ -1307,7 +1346,7 @@ class DeliveryHandlerTest {
         // Never contacted the endpoint, never scheduled a retry, never touched
         // subscription health (a policy skip says nothing about endpoint health).
         verify(transport, never()).deliver(any(), any(), any(), any());
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
                 anyString(), any(), any(), any(), anyInt(), any(), any());
         // Signing secret is never even fetched — no I/O before the drop.
@@ -1332,7 +1371,7 @@ class DeliveryHandlerTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         verify(transport, never()).deliver(any(), any(), any(), any());
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
     }
 
     @Test
@@ -1576,6 +1615,6 @@ class DeliveryHandlerTest {
         assertThat(counter(CyclesMetrics.DELIVERY_FAILED,
                 "tenant", "t-1", "event_type", "tenant.created", "reason", "transport_error"))
                 .isEqualTo(1.0);
-        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong());
+        verify(deliveryRepository).updateOwnedAndScheduleRetry(eq(delivery), eq(claimed("del-1")), anyLong(), anyBoolean());
     }
 }

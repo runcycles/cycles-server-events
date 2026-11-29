@@ -351,15 +351,17 @@ class RedisAtomicityIntegrationTest {
         try (Jedis jedis = pool.getResource()) {
             jedis.del("dispatch:pending", "dispatch:processing", "dispatch:processing:claimed_at",
                     "dispatch:processing:claim_owner");
-            jedis.lpush("dispatch:pending", "owned-delivery");
+            jedis.lpush("dispatch:pending", "owned-delivery", "later-delivery");
         }
 
         ClaimedDelivery first = deliveries.claimPending(1);
-        assertThat(first).isNotNull();
+        assertThat(first.deliveryId()).isEqualTo("owned-delivery");
+        // The old worker crashed before HTTP. Its lease has expired but its claim is still young.
+        assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isFalse();
         assertThat(deliveries.recoverStaleProcessing(System.currentTimeMillis() + 1_000, 100))
                 .isEqualTo(1);
         ClaimedDelivery successor = deliveries.claimPending(1);
-        assertThat(successor).isNotNull();
+        assertThat(successor.deliveryId()).isEqualTo(first.deliveryId());
         assertThat(successor.claimToken()).isNotEqualTo(first.claimToken());
 
         assertThat(deliveries.ack(first)).isFalse();
@@ -369,6 +371,9 @@ class RedisAtomicityIntegrationTest {
                     .isEqualTo(successor.claimToken());
         }
         assertThat(deliveries.ack(successor)).isTrue();
+        ClaimedDelivery later = deliveries.claimPending(1);
+        assertThat(later.deliveryId()).isEqualTo("later-delivery");
+        assertThat(deliveries.ack(later)).isTrue();
     }
 
     @Test
@@ -382,14 +387,10 @@ class RedisAtomicityIntegrationTest {
             jedis.zadd("dispatch:processing:claimed_at", 20_000, deliveryId);
             jedis.hset("dispatch:processing:claim_owner", deliveryId, successorOwner);
 
-            String script = (String) ReflectionTestUtils.getField(
-                    DeliveryQueueRepository.class, "RECORD_PROCESSING_CLAIM_LUA");
-            Object result = jedis.eval(script,
-                    List.of("dispatch:processing", "dispatch:processing:claimed_at",
-                            "dispatch:processing:claim_owner"),
-                    List.of(deliveryId, "30000", "stale-owner"));
-
-            assertThat(result).isEqualTo(-1L);
+            // A duplicate pending entry reaches the claim recorder after a
+            // successor has already claimed the same delivery.
+            jedis.rpush("dispatch:pending", deliveryId);
+            assertThat(new DeliveryQueueRepository(pool).claimPending(1)).isNull();
             assertThat(jedis.hget("dispatch:processing:claim_owner", deliveryId))
                     .isEqualTo(successorOwner);
             assertThat(jedis.zscore("dispatch:processing:claimed_at", deliveryId))
@@ -413,6 +414,7 @@ class RedisAtomicityIntegrationTest {
             jedis.zadd("dispatch:processing:claimed_at", 1_000, deliveryId);
             jedis.hset("dispatch:processing:claim_owner", deliveryId, claim.claimToken());
             jedis.set("delivery:" + deliveryId, rawPayload);
+            jedis.zadd("dispatch:retry", 10_000, deliveryId);
         }
 
         assertThat(deliveries.deadLetterCorruptOwned(
@@ -420,6 +422,7 @@ class RedisAtomicityIntegrationTest {
         assertThat(deliveries.deadLetterCorruptOwned(claim, 2_000)).isTrue();
 
         try (Jedis jedis = pool.getResource()) {
+            assertThat(jedis.zscore("dispatch:retry", deliveryId)).isNull();
             assertThat(jedis.llen("dispatch:failed")).isEqualTo(2);
             JsonNode deadLetter = mapper.readTree(jedis.lindex("dispatch:failed", 0));
             assertThat(deadLetter.path("delivery_id").asText()).isEqualTo(deliveryId);
@@ -652,27 +655,222 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
-    void boundedRecoveryStartsAtOldestWorkSoTheTailCannotStarve() {
+    void explicitlyDeferredClaimFreesTheQueueAndPreservesItsPriorRetrySchedule() {
+        DeliveryQueueRepository deliveries = new DeliveryQueueRepository(pool);
+        var pendingDelivery = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (Jedis jedis = pool.getResource()) {
+            jedis.del("dispatch:pending", "dispatch:processing", "dispatch:processing:claim_owner",
+                    "dispatch:processing:claimed_at", "dispatch:ordering:lock", "dispatch:retry");
+            jedis.lpush("dispatch:pending", "waiting", "next");
+            ClaimedDelivery claim = deliveries.claimPending(1);
+            assertThat(deliveries.deferOwned(claim)).isFalse(); // tenant still unknown
+            assertThat(deliveries.waitForTenantPredecessor(claim, "defer-test", pendingDelivery)).isFalse();
+            assertThat(deliveries.deferOwned(new ClaimedDelivery("waiting", "superseded"))).isFalse();
+            assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isFalse();
+            jedis.zadd("dispatch:retry", 123456, "waiting");
+            assertThat(deliveries.deferOwned(claim)).isTrue();
+            assertThat(jedis.zscore("dispatch:retry", "waiting")).isEqualTo(123456);
+            assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isTrue();
+            try {
+                ClaimedDelivery next = deliveries.claimPending(1);
+                assertThat(next.deliveryId()).isEqualTo("next");
+                assertThat(deliveries.ack(next)).isTrue();
+            } finally {
+                deliveries.releaseOrderingLock("successor");
+            }
+        }
+    }
+
+    @Test
+    void recoveredFollowerIsParkedOnceAndAQuarantinedHeadReleasesIt() {
+        var deliveries = new DeliveryQueueRepository(pool);
+        String tenant = "tenant-recovery";
+        String head = "ordered-head";
+        String follower = "ordered-follower";
+        var pendingDelivery = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (Jedis jedis = pool.getResource()) {
+            jedis.del("dispatch:pending", "dispatch:processing", "dispatch:processing:claim_owner",
+                    "dispatch:processing:claimed_at", "dispatch:recovery:staged", "dispatch:retry",
+                    "dispatch:ordering:tenant:" + tenant);
+            jedis.lpush("dispatch:pending", head, follower);
+            var first = deliveries.claimPending(1);
+            assertThat(deliveries.waitForTenantPredecessor(first, tenant, pendingDelivery)).isFalse();
+            // DNS failed: the normal retry transaction has scheduled the head before ack.
+            jedis.set("delivery:" + head, "{\"status\":\"RETRYING\"}");
+            jedis.zadd("dispatch:retry", 0, head);
+            assertThat(deliveries.ack(first, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            var parked = deliveries.claimPending(1);
+            assertThat(deliveries.waitForTenantPredecessor(parked, tenant, pendingDelivery)).isTrue();
+
+            // Crash after parking but before ack. The replacement must not append B twice.
+            assertThat(deliveries.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isOne();
+            var recovered = deliveries.claimPending(1);
+            assertThat(deliveries.waitForTenantPredecessor(recovered, tenant, pendingDelivery)).isTrue();
+            assertThat(deliveries.ack(parked)).isFalse();
+            assertThat(deliveries.ack(recovered, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(jedis.lrange("dispatch:ordering:tenant:" + tenant, 0, -1)).containsExactly(head, follower);
+
+            // A crash can also leave a parked follower whose record is later corrupted.
+            jedis.lpush("dispatch:pending", "corrupt-follower");
+            var corruptFollower = deliveries.claimPending(1);
+            assertThat(deliveries.waitForTenantPredecessor(corruptFollower, tenant, pendingDelivery)).isTrue();
+            assertThat(deliveries.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isOne();
+            var corruptRecovered = deliveries.claimPending(1);
+            jedis.set("delivery:corrupt-follower", "{bad-json");
+            assertThat(deliveries.deadLetterCorruptOwned(corruptRecovered, 9)).isTrue();
+            assertThat(jedis.hexists("dispatch:ordering:members", "corrupt-follower")).isFalse();
+            assertThat(jedis.lrange("dispatch:ordering:tenant:" + tenant, 0, -1)).containsExactly(head, follower);
+
+            assertThat(deliveries.popRetryReady(1, 1)).containsExactly(head);
+            var retry = deliveries.claimPending(1);
+            assertThat(deliveries.waitForTenantPredecessor(retry, tenant, pendingDelivery)).isFalse();
+            jedis.set("delivery:" + head, "{bad-json");
+            jedis.lpush("dispatch:pending", "ready-other-tenant");
+            assertThat(deliveries.deadLetterCorruptOwned(retry, 10)).isTrue();
+            var unrelated = deliveries.claimPending(1);
+            assertThat(unrelated.deliveryId()).isEqualTo("ready-other-tenant");
+            assertThat(deliveries.ack(unrelated)).isTrue();
+            var next = deliveries.claimPending(1);
+            assertThat(next.deliveryId()).isEqualTo(follower);
+            assertThat(deliveries.waitForTenantPredecessor(next, tenant, pendingDelivery)).isFalse();
+            assertThat(deliveries.ack(next)).isTrue();
+            assertThat(jedis.exists("dispatch:ordering:tenant:" + tenant)).isFalse();
+        }
+    }
+
+    @Test
+    void lostReplyReleasesParkedFollowerInTheRetryCommitBeforeAck() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var repository = new DeliveryRepository(pool, mapper);
+        var row = Delivery.builder().deliveryId("sent-no-reply").eventId("evt-sent")
+                .subscriptionId("sub-sent").status(DeliveryStatus.PENDING).attemptedAt(Instant.now()).build();
+        String tenant = "lost-reply";
+        String id = row.getDeliveryId();
+        try (Jedis jedis = pool.getResource()) {
+            jedis.del("dispatch:pending", "dispatch:processing", "dispatch:retry", "dispatch:recovery:staged");
+            jedis.set("delivery:" + id, mapper.writeValueAsString(row));
+            jedis.lpush("dispatch:pending", id, "waiting-follower");
+            var first = queue.claimPending(1);
+            assertThat(queue.waitForTenantPredecessor(first, tenant, row)).isFalse();
+            assertThat(queue.deferOwned(first)).isTrue();
+            var follower = queue.claimPending(1);
+            assertThat(queue.waitForTenantPredecessor(follower, tenant, row)).isTrue();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly(id);
+            var retry = queue.claimPending(1);
+            row.setStatus(DeliveryStatus.RETRYING);
+            long due = System.currentTimeMillis() + 60_000;
+            row.setNextRetryAt(Instant.ofEpochMilli(due));
+            assertThat(repository.updateOwnedAndScheduleRetry(row, retry, due, true)).isTrue();
+            assertThat(jedis.lrange("dispatch:pending", 0, -1)).containsExactly("waiting-follower");
+            // Even if the scheduler sees this retry as due, the live claim owns it.
+            assertThat(queue.popRetryReady(due, 1)).isEmpty();
+            // The worker dies here. Recovery must preserve both the retry and one wakeup.
+            assertThat(queue.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isOne();
+            assertThat(queue.popRetryReady(due, 1)).isEmpty();
+            var recovered = queue.claimPending(1);
+            assertThat(recovered.deliveryId()).isEqualTo(id);
+            assertThat(queue.scheduleRetryOwned(recovered, due)).isTrue();
+            assertThat(queue.ack(recovered, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(jedis.zscore("dispatch:retry", id)).isEqualTo((double) due);
+            var next = queue.claimPending(1);
+            assertThat(next.deliveryId()).isEqualTo("waiting-follower");
+            assertThat(queue.ack(next)).isTrue();
+            assertThat(jedis.exists("dispatch:ordering:tenant:" + tenant)).isFalse();
+            jedis.zrem("dispatch:retry", id);
+        }
+    }
+
+    @Test
+    void dispatchedRetryCanBeDeferredAgainWithoutRejoiningTheTenantQueue() {
+        var queue = new DeliveryQueueRepository(pool);
+        var retry = Delivery.builder().status(DeliveryStatus.RETRYING).responseStatus(503).build();
+        try (Jedis jedis = pool.getResource()) {
+            String id = "retry-after-response";
+            String fifo = "dispatch:ordering:tenant:retry-test";
+            jedis.del("dispatch:pending", "dispatch:processing", "dispatch:retry", fifo);
+            jedis.rpush(fifo, "waiting-for-secret", id);
+            jedis.hset("dispatch:ordering:members", id, fifo);
+            jedis.lpush("dispatch:pending", id);
+            var claim = queue.claimPending(1);
+            // Reconcile a retry enrolled by a previous worker.
+            assertThat(queue.waitForTenantPredecessor(claim, "retry-test", retry)).isFalse();
+            assertThat(jedis.lrange(fifo, 0, -1)).containsExactly("waiting-for-secret");
+            assertThat(jedis.hexists("dispatch:ordering:members", id)).isFalse();
+
+            // The most recent retry lost its response. Its prior dispatch still counts.
+            retry.setResponseStatus(null);
+            jedis.set("delivery:" + id, "{\"status\":\"RETRYING\"}");
+            assertThat(queue.deferOwned(claim)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly(id);
+            var next = queue.claimPending(1);
+            assertThat(queue.waitForTenantPredecessor(next, "retry-test", retry)).isFalse();
+            assertThat(queue.ack(next)).isTrue();
+            assertThat(jedis.lrange(fifo, 0, -1)).containsExactly("waiting-for-secret");
+            jedis.del(fifo);
+        }
+    }
+
+    @Test
+    void restoresLegacyRotatedProcessingByClaimTimeAcrossBatches() {
         DeliveryQueueRepository deliveries = new DeliveryQueueRepository(pool);
         long now = 300_000L;
         try (Jedis jedis = pool.getResource()) {
             jedis.del("dispatch:pending", "dispatch:processing", "dispatch:processing:claimed_at",
-                    "dispatch:processing:claim_owner");
-            jedis.rpush("dispatch:processing", "oldest-stale");
-            jedis.zadd("dispatch:processing:claimed_at", now - 1_000, "oldest-stale");
-            jedis.hset("dispatch:processing:claim_owner", "oldest-stale", "oldest-owner");
-            for (int i = 0; i < 1_000; i++) {
-                String fresh = "fresh-" + i;
-                jedis.lpush("dispatch:processing", fresh);
-                jedis.zadd("dispatch:processing:claimed_at", now, fresh);
-                jedis.hset("dispatch:processing:claim_owner", fresh, "owner-" + i);
+                    "dispatch:processing:claim_owner", "dispatch:recovery:staged");
+            for (int i = 0; i <= 1_000; i++) {
+                String id = "upgrade-" + i;
+                jedis.lpush("dispatch:processing", id);
+                jedis.zadd("dispatch:processing:claimed_at", now + i, id);
+                jedis.hset("dispatch:processing:claim_owner", id, "owner-" + i);
+            }
+            jedis.eval("""
+                    for i = 1, 1000 do
+                      redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')
+                    end
+                    """, List.of("dispatch:processing"), List.of());
+            assertThat(jedis.lindex("dispatch:processing", -1)).isEqualTo("upgrade-1000");
+            jedis.lpush("dispatch:pending", "later-event");
+            assertThat(deliveries.recoverStaleProcessing(now + 2_000, 100)).isZero();
+            assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isFalse();
+            assertThat(deliveries.recoverStaleProcessing(now + 2_001, 100)).isEqualTo(1_000);
+            assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isFalse();
+            assertThat(deliveries.recoverStaleProcessing(now + 2_002, 100)).isOne();
+            assertThat(deliveries.tryAcquireOrderingLock("successor", 60_000)).isTrue();
+            try {
+                for (int i = 0; i <= 1_000; i++) {
+                    assertThat(jedis.rpop("dispatch:pending")).isEqualTo("upgrade-" + i);
+                }
+                assertThat(jedis.rpop("dispatch:pending")).isEqualTo("later-event");
+            } finally {
+                deliveries.releaseOrderingLock("successor");
             }
         }
+    }
 
-        assertThat(deliveries.recoverStaleProcessing(now, 100)).isEqualTo(1);
+    @Test
+    void quarantinesMalformedQueueIdsAndKeepsDispatching() throws Exception {
+        var queue = new DeliveryQueueRepository(pool, 2);
         try (Jedis jedis = pool.getResource()) {
-            assertThat(jedis.lrange("dispatch:pending", 0, -1)).containsExactly("oldest-stale");
-            assertThat(jedis.llen("dispatch:processing")).isEqualTo(1_000);
+            jedis.del("dispatch:pending", "dispatch:processing", "dispatch:failed");
+            jedis.lpush("dispatch:pending", "", " ", "\u2003", "valid");
+            for (int i = 0; i < 3; i++) assertThat(queue.claimPending(1)).isNull();
+            assertThat(jedis.llen("dispatch:processing")).isZero();
+            assertThat(jedis.llen("dispatch:failed")).isEqualTo(2);
+            var entry = mapper.readTree(jedis.lindex("dispatch:failed", 0));
+            assertThat(entry.path("reason").asText()).isEqualTo("invalid_delivery_id");
+            assertThat(entry.path("delivery_id").asText()).isEqualTo("\u2003");
+            byte[] invalidUtf8 = {(byte) 0xff};
+            jedis.rpush("dispatch:pending".getBytes(java.nio.charset.StandardCharsets.UTF_8), invalidUtf8);
+            assertThat(queue.claimPending(1)).isNull();
+            var binary = mapper.readTree(jedis.lindex("dispatch:failed", 0));
+            assertThat(binary.path("reason").asText()).isEqualTo("invalid_delivery_id");
+            assertThat(binary.path("delivery_id_base64").binaryValue()).containsExactly(invalidUtf8);
+            assertThat(jedis.llen("dispatch:failed")).isEqualTo(2);
+            var valid = queue.claimPending(1);
+            assertThat(valid.deliveryId()).isEqualTo("valid");
+            assertThat(queue.ack(valid)).isTrue();
         }
     }
 }

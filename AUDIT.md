@@ -1,5 +1,39 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-28 — Delivery and evidence worker review
+
+A webhook completes when the receiver returns its final HTTP status. The worker closes
+the unused body immediately. Receiver tests cover 200 and 503 with a stalled body,
+and a timeout before response headers. Invalid custom header diagnostics identify the
+header name. The guard checks the hostname allowlist before DNS. Resolution failures
+for allowed hosts use the subscription retry policy.
+
+Blank and invalid UTF-8 delivery IDs go to the bounded dispatch quarantine.
+Binary IDs are preserved as Base64. Deterministically corrupt delivery and event
+records enter quarantine with their source IDs. Redis read outages remain retryable.
+Confirmed HTTP retries bypass newer tenant heads, and an awakened follower joins
+the ready queue behind existing work. The rollback procedure drains dispatch on
+the upgraded fleet and verifies all five work keys together before starting legacy workers.
+
+Stored deliveries require the schema's `attempted_at` and a single JSON document.
+Acknowledgement uses the handler's queue decision without reparsing the delivery.
+Redis commits a dispatched retry and wakes its tenant follower atomically, including
+when the receiver reads the POST and closes the connection before replying.
+Recovery and the retry scheduler coordinate through the claim owner so only one
+can requeue an in-flight retry. Quarantine cancels a scheduled retry for that claim.
+Invalid queue IDs increment the quarantine counter after the Redis move succeeds.
+
+Redis stages stale claims by recorded claim time and restores them ahead of newer
+work. A Redis upgrade test rotates 1,001 legacy claims and checks the order of every restored ID.
+A durable tenant FIFO retains a delivery during a pre-send failure. The end-to-end
+test withholds a signing secret, observes another tenant's webhook, restores the
+secret, and verifies both same-tenant webhooks arrive in order.
+
+The evidence worker processes up to 32 records per scheduled invocation using
+nonblocking claims after the first. Budget lifecycle field checks now apply to
+the event types listed under `EventDataBudgetLifecycle`. Regression tests cover
+runtime budget alerts, optional ledger IDs, deadline expiry, and header diagnostics.
+
 ## 2026-11-26 — Encrypted webhook headers
 
 Subscription reads decrypt the admin service’s AES-GCM header envelope before delivery. Existing plaintext rows remain readable. Delivery finalization updates the stored JSON tree and preserves the encrypted envelope. Deploy this reader to all workers and runtime 0.1.25.61 to event producers. Drain and stop all older admin writers before enabling admin 0.1.25.56. Older writers can discard the envelope during unrelated edits.

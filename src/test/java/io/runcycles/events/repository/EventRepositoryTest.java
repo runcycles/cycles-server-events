@@ -76,6 +76,16 @@ class EventRepositoryTest {
     }
 
     @Test
+    void wrongRedisTypeIsQuarantinedAndOtherRedisErrorsRemainRetryable() {
+        var wrongType = new redis.clients.jedis.exceptions.JedisDataException("WRONGTYPE key holds a list");
+        var unavailable = new redis.clients.jedis.exceptions.JedisDataException("LOADING dataset");
+        when(jedis.get("event:bad")).thenThrow(wrongType, unavailable);
+        assertThatThrownBy(() -> repository.findById("bad"))
+                .isInstanceOf(EventRepository.CorruptEventRecordException.class);
+        assertThatThrownBy(() -> repository.findById("bad")).isSameAs(unavailable);
+    }
+
+    @Test
     void findById_notFound() {
         when(jedis.get("event:evt-missing")).thenReturn(null);
 
@@ -90,7 +100,20 @@ class EventRepositoryTest {
 
         assertThatThrownBy(() -> repository.findById("evt-bad"))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Failed to read event");
+                .hasMessage("stored event record is invalid");
+    }
+
+    @Test
+    void storedNullAndInvalidIdentityAreCorruptWhileConnectionFailuresRemainRetryable() {
+        when(jedis.get("event:bad")).thenReturn("null", "{}")
+                .thenThrow(new redis.clients.jedis.exceptions.JedisConnectionException("offline"));
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> repository.findById("bad"))
+                    .isInstanceOfSatisfying(EventRepository.CorruptEventRecordException.class,
+                            corrupt -> assertThat(corrupt.eventId()).isEqualTo("bad"));
+        }
+        assertThatThrownBy(() -> repository.findById("bad"))
+                .hasCauseInstanceOf(redis.clients.jedis.exceptions.JedisConnectionException.class);
     }
 
     @Test

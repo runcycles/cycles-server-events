@@ -249,7 +249,7 @@ class EventPayloadValidatorTest {
     // --- Rule 4: budget_data_shape ---
 
     @Test
-    void budget_event_missing_ledger_id_emitsWarning() {
+    void budgetLifecycleAllowsOmittedLedgerId() {
         Map<String, Object> data = new HashMap<>();
         data.put("operation", "CREDIT");
         Event event = Event.builder()
@@ -262,14 +262,13 @@ class EventPayloadValidatorTest {
                 .data(data)
                 .build();
         validator.validate(event);
-        assertThat(warningCount("budget.funded",
-                EventPayloadValidator.RULE_BUDGET_DATA_SHAPE)).isGreaterThanOrEqualTo(1.0);
+        assertThat(registry.find(CyclesMetrics.EVENTS_PAYLOAD_INVALID).counters()).isEmpty();
     }
 
     @Test
-    void budgetEventRejectsBlankLedgerAndNonStringOperation() {
+    void budgetEventRejectsNonStringLedgerAndOperation() {
         Map<String, Object> data = new HashMap<>();
-        data.put("ledger_id", " ");
+        data.put("ledger_id", 123);
         data.put("operation", 42);
         Event event = Event.builder()
                 .eventId("evt-1")
@@ -285,6 +284,15 @@ class EventPayloadValidatorTest {
 
         assertThat(warningCount("budget.updated", EventPayloadValidator.RULE_BUDGET_DATA_SHAPE))
                 .isEqualTo(2.0);
+    }
+
+    @Test
+    void runtimeBudgetExhaustedPayloadConformsWithoutLifecycleFields() {
+        Event event = validBudgetResetSpent();
+        event.setEventType("budget.exhausted");
+        event.setData(Map.of("scope", "tenant:t-1", "threshold", 1.0, "direction", "rising"));
+        validator.validate(event);
+        assertThat(registry.find(CyclesMetrics.EVENTS_PAYLOAD_INVALID).counters()).isEmpty();
     }
 
     @Test

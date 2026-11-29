@@ -47,9 +47,8 @@ import java.util.regex.Pattern;
  * for this guard and remains documented in AUDIT.md.
  *
  * <p>Returns a violation reason string, or {@code null} when the URL is
- * allowed. Unresolvable hosts are treated as violations when CIDR ranges
- * are configured (fail-closed, mirroring admin): without resolution the
- * ranges cannot be checked. A config read/parse failure propagates as
+ * allowed. An unresolvable host raises a retryable failure before transport.
+ * A config read/parse failure propagates as
  * {@link IllegalStateException} from the repository — an INDETERMINATE
  * policy is deliberately not converted into either an allow or a block;
  * the caller retries the delivery once the config is readable.
@@ -112,6 +111,13 @@ public class WebhookUrlGuard {
         // Admin-authored CIDRs are always additive to the built-in baseline.
         // The local/dev escape hatch disables only the baseline, not admin policy.
         blockedRanges.addAll(parseCidrRanges(config.getBlockedCidrRanges()));
+        List<String> patterns = config.getAllowedUrlPatterns();
+        if (patterns != null && !patterns.isEmpty()) {
+            boolean matched = patterns.stream().anyMatch(p -> matchesGlob(url, p));
+            if (!matched) {
+                return "URL does not match any allowed pattern";
+            }
+        }
         try {
             InetAddress[] addresses = InetAddress.getAllByName(host);
             for (InetAddress addr : addresses) {
@@ -128,18 +134,15 @@ public class WebhookUrlGuard {
                 }
             }
         } catch (UnknownHostException e) {
-            if (!blockedRanges.isEmpty()) {
-                return "Cannot resolve hostname: " + host;
-            }
-        }
-        List<String> patterns = config.getAllowedUrlPatterns();
-        if (patterns != null && !patterns.isEmpty()) {
-            boolean matched = patterns.stream().anyMatch(p -> matchesGlob(url, p));
-            if (!matched) {
-                return "URL does not match any allowed pattern";
-            }
+            throw new HostResolutionException(e);
         }
         return null;
+    }
+
+    public static final class HostResolutionException extends RuntimeException {
+        public HostResolutionException(UnknownHostException cause) {
+            super("Webhook hostname could not be resolved", cause);
+        }
     }
 
     private List<CidrRange> parseCidrRanges(List<String> cidrStrings) {

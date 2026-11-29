@@ -39,6 +39,8 @@ public class EvidenceWorker {
     private static final Logger LOG = LoggerFactory.getLogger(EvidenceWorker.class);
     private static final Pattern TRACE_ID = Pattern.compile("^[0-9a-f]{32}$");
     private static final Pattern EVIDENCE_ID = Pattern.compile("^[0-9a-f]{64}$");
+    private static final int MAX_RECORDS_PER_POLL = 32;
+
     private final EvidenceQueueConsumer consumer;
     private final CyclesEvidenceEnvelopeBuilder builder;
     private final CyclesEvidenceSchemaValidator schemaValidator;
@@ -87,27 +89,32 @@ public class EvidenceWorker {
 
     @Scheduled(fixedDelayString = "${cycles.evidence.queue.loop-delay-ms:25}")
     public void processNext() {
-        if (System.currentTimeMillis() < claimRetryNotBeforeMs) {
-            return;
+        for (int i = 0; i < MAX_RECORDS_PER_POLL; i++) {
+            if (System.currentTimeMillis() < claimRetryNotBeforeMs) return;
+            // Wait for the first item only. Drain a bounded batch when work is already available.
+            if (!processOne(i == 0)) return;
         }
+    }
+
+    private boolean processOne(boolean waitForRecord) {
         ClaimedEvidence claim;
         try {
-            claim = consumer.claim(timeoutSeconds);
+            claim = waitForRecord ? consumer.claim(timeoutSeconds) : consumer.claimReady();
         } catch (JedisConnectionException unavailable) {
             deferClaims(queueFailureBackoffMs);
             LOG.warn("Evidence queue Redis connection failure: pending_queue=evidence:pending processing_queue=evidence:processing timeout_seconds={} error={}",
                     timeoutSeconds, safe(unavailable.getMessage()));
             metrics.recordEvidenceRetryDeferred(null, "queue_unavailable");
-            return;
+            return false;
         } catch (RuntimeException unexpected) {
             deferClaims(queueFailureBackoffMs);
             LOG.error("Evidence queue claim failed: pending_queue=evidence:pending processing_queue=evidence:processing timeout_seconds={} error={}",
                     timeoutSeconds, safe(unexpected.getMessage()), unexpected);
             metrics.recordEvidenceRetryDeferred(null, "claim_failure");
-            return;
+            return false;
         }
         if (claim == null) {
-            return;
+            return false;
         }
         String record = claim.recordJson();
         EvidenceSourceLogContext claimedContext = sourceContext(record);
@@ -125,10 +132,10 @@ public class EvidenceWorker {
                     safe(ctx.artifactType()), safe(ctx.evidenceId()), safe(ctx.traceId()), ctx.issuedAtMs(),
                     safe(identityMismatch.getMessage()));
             metrics.recordEvidenceRetryDeferred(ctx.artifactType(), "identity_mismatch");
-            return;
+            return false;
         } catch (JsonProcessingException | IllegalArgumentException invalidSource) {
             deadLetterInvalidSource(claim, invalidSource);
-            return;
+            return true;
         } catch (Exception buildFailure) {
             deferClaims(infrastructureBackoffMs);
             EvidenceSourceLogContext ctx = sourceContext(record);
@@ -136,7 +143,7 @@ public class EvidenceWorker {
                     safe(ctx.artifactType()), safe(ctx.evidenceId()), safe(ctx.traceId()), ctx.issuedAtMs(),
                     buildFailure.getClass().getSimpleName(), safe(buildFailure.getMessage()), buildFailure);
             metrics.recordEvidenceRetryDeferred(ctx.artifactType(), "build_failure");
-            return;
+            return false;
         }
         try {
             sink.accept(envelope);
@@ -148,7 +155,7 @@ public class EvidenceWorker {
                     safe(ctx.traceId()), ctx.issuedAtMs(), ctx.parseable(),
                     safe(storeFailure.getMessage()), storeFailure);
             metrics.recordEvidenceRetryDeferred(ctx.artifactType(), "store_failure");
-            return;
+            return false;
         }
         metrics.recordEvidenceStored(envelope.envelope().path("artifact_type").asText(null));
         // Stored successfully → remove from the in-flight processing list. If the ack
@@ -173,6 +180,7 @@ public class EvidenceWorker {
                     safe(ctx.traceId()), ctx.issuedAtMs(), ctx.parseable(), safe(ackEx.getMessage()), ackEx);
             metrics.recordEvidenceRetryDeferred(ctx.artifactType(), "ack_failure");
         }
+        return true;
     }
 
     private void deadLetterInvalidSource(ClaimedEvidence claim, Exception invalidSource) {
