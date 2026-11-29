@@ -440,9 +440,9 @@ Contributions of a packaged dashboard JSON are welcome.
 
 ### Upgrading dispatch workers
 
-For the first cutover to tenant-ordered dispatch, stop legacy workers before starting upgraded replicas. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
+For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starting upgraded replicas. The new workers route the existing producer queue into durable tenant send queues. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
 
-Before starting the new workers, verify that their Redis ACL permits access to `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
 ### Rolling back tenant-ordered dispatch
 
@@ -450,7 +450,7 @@ Before starting the new workers, verify that their Redis ACL permits access to `
 2. Run the following read-only check against the dispatch Redis database. Its single result includes queued, in-flight, deferred, staged and parked work.
 
    ```sh
-   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members
+   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members dispatch:send:members dispatch:send:ready dispatch:sending
    ```
 
 3. Wait for `0`, then stop all upgraded workers and repeat the check while producers are still paused. If the result is positive, resume upgraded workers and continue draining. An older worker cannot wake a parked delivery.
@@ -493,13 +493,7 @@ climb in `cycles_webhook_delivery_attempts_total`.
    `cycles_webhook_delivery_latency_seconds_sum` rate. A tenant with a
    slow endpoint can hold a dispatcher thread for the full HTTP timeout
    (default 30s).
-4. The global `dispatch:ordering:lock` deliberately permits only one claim/send
-   section fleet-wide. At the 30-second HTTP timeout the worst-case ceiling is
-   roughly two webhook deliveries per minute, and adding replicas improves
-   failover only. Lower `dispatch.http.timeout-seconds`, repair the slow target,
-   or raise `MAX_DELIVERY_AGE_MS` while draining an accepted backlog. Parallel
-   delivery requires a future per-subscription/tenant ordering design; do not
-   remove the global lock ad hoc.
+4. Compare `LLEN dispatch:send:ready` (eligible tenants), `LLEN dispatch:sending` (active sends) and `LLEN dispatch:send:tenant:{tenantId}` (a tenant's outstanding work). A slow tenant can accumulate a backlog while other tenants send. Stale send claims return to the ready queue at the head of their own tenant's queue.
 
 ### Symptom: security policy is indeterminate
 
@@ -623,7 +617,7 @@ don't fit.
 | `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` | `180000` | Minimum age before an in-flight delivery is requeued. It must exceed both `DISPATCH_ORDERING_LEASE_MS` and the configured pending-plus-HTTP timeout duration; startup rejects unsafe combinations. |
 | `DISPATCH_PROCESSING_RECOVERY_INTERVAL_MS` | `30000` | How often replicas recheck for stale in-flight deliveries. |
 | `DISPATCH_FAILED_MAX_LEN` | `10000` | Number of newest corrupt-delivery wrappers retained in `dispatch:failed`. Raise only with a Redis memory budget and alerting in place. |
-| `DISPATCH_ORDERING_LEASE_MS` | `120000` | Global claim/send critical-section TTL. It preserves initial-claim order but caps fleet throughput at one in-flight send; replicas are standby/failover. It must exceed BLMOVE plus HTTP and Redis state-write time. |
+| `DISPATCH_ORDERING_LEASE_MS` | `120000` | Lease for ordered admission into tenant queues. The sender runs independently. Keep above the configured claim and HTTP timeouts. |
 | `DISPATCH_ORDERING_CONTENTION_BACKOFF_MS` | `500` | Randomized half-to-full backoff after a global ordering-lease miss or Redis error. Raise if idle replicas create noticeable lease traffic. |
 | `DISPATCH_EVENT_OUTBOX_POLL_INTERVAL_MS` / `DISPATCH_EVENT_OUTBOX_BATCH_SIZE` | `1000` / `25` | Poll cadence and maximum durable dispatcher meta-event tasks considered per pass. |
 | `DISPATCH_EVENT_OUTBOX_CLAIM_LEASE_MS` / `DISPATCH_EVENT_OUTBOX_RETRY_DELAY_MS` | `30000` / `5000` | Per-task owner lease and next-attempt delay. Keep the lease above normal Redis event-save latency. |

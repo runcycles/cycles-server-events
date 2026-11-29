@@ -1,7 +1,27 @@
 # Operator tools
 
-Standalone helpers for running this service. They are **not** part of the Maven
-build or the service runtime — plain source files you run directly.
+Standalone helpers for operating and testing the events service.
+
+## Webhook dispatch load test
+
+From the repository root, run the released worker, Redis and a paced webhook load generator on an isolated Docker Compose network. The services publish no host ports. The command exits unsuccessfully for missing, duplicate or out-of-order deliveries, unexpected Redis delivery states, quarantine or a drain timeout.
+
+```sh
+docker compose -p cycles-dispatch-load -f tools/load-test/compose.yaml up --build --scale worker=1 --attach load --exit-code-from load
+docker compose -p cycles-dispatch-load -f tools/load-test/compose.yaml down --volumes
+```
+
+Repeat with `--scale worker=2` to measure replica scaling. Each run warms up with 32 deliveries and then alternates the order of two scenarios across repeats. The producer enqueues round-robin across eight tenants on a fixed schedule independent of completion. All receivers reply immediately in the baseline. In the mixed scenario, tenant zero delays its response headers. Event and subscription setup completes before timing starts.
+
+| Environment variable | Default | Meaning |
+| --- | ---: | --- |
+| `EVENTS_IMAGE` | `ghcr.io/runcycles/cycles-server-events:0.1.25.27` | Worker image under test |
+| `LOAD_COUNT` | 160 | Deliveries per measured scenario |
+| `LOAD_RATE` | 20 | Target enqueues per second. Set to zero for an unpaced burst. |
+| `LOAD_SLOW_MS` | 500 | Response delay for one tenant in the mixed scenario |
+| `LOAD_REPEATS` | 2 | Number of baseline and mixed pairs |
+
+Each JSON result reports the observed input rate, completions per second across the full run, and time to drain after input stops. Healthy-tenant latency runs from issuing the Redis enqueue to reading the POST body at the receiver. Percentiles use the same seven tenants in both scenarios. The backlog count covers requests the receiver had yet to read when the last enqueue returned. An immediate-response run that keeps up with paced input measures that input rate. Use a burst to measure how fast the worker drains a backlog.
 
 ## `EvidenceKeygen.java` — CyclesEvidence identity keygen (v0.1)
 

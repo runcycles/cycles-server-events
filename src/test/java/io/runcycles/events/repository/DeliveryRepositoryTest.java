@@ -254,9 +254,10 @@ class DeliveryRepositoryTest {
         assertThat(repository.updateOwnedAndScheduleRetry(delivery, claim, 1234L)).isTrue();
 
         verify(jedis).eval(anyString(), eq(java.util.List.of("delivery:del-1",
-                        "dispatch:processing:claim_owner", "dispatch:retry", "dispatch:ordering:members", "dispatch:pending")),
+                        "dispatch:processing:claim_owner", "dispatch:retry", "dispatch:ordering:members", "dispatch:pending", "dispatch:processing",
+                        "dispatch:processing:claimed_at", "dispatch:send:members", "dispatch:send:ready")),
                 eq(java.util.List.of(objectMapper.writeValueAsString(delivery),
-                        "del-1", "token", "1234", "unsent")));
+                        "del-1", "token", "1234", "unsent", "ADMISSION")));
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(delivery, claim, -1))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(
@@ -269,7 +270,7 @@ class DeliveryRepositoryTest {
         var claim = new ClaimedDelivery("del", "owner");
         var row = Delivery.builder().deliveryId("del").status(DeliveryStatus.RETRYING).responseStatus(503).build();
         when(jedis.eval(anyString(), anyList(),
-                eq(java.util.List.of(objectMapper.writeValueAsString(row), "del", "owner", "1234", "sent"))))
+                eq(java.util.List.of(objectMapper.writeValueAsString(row), "del", "owner", "1234", "sent", "ADMISSION"))))
                 .thenReturn(1L);
         assertThat(repository.updateOwnedAndScheduleRetry(row, claim, 1234)).isTrue();
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(null, claim, 1234))

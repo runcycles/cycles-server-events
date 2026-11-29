@@ -84,6 +84,14 @@ public class DeliveryHandler {
         this.maxDeliveryAgeMs = maxDeliveryAgeMs;
     }
 
+    /** Source events are immutable. Reload at dispatch for validation and current policy checks. */
+    public String routingTenant(ClaimedDelivery claim) {
+        Delivery delivery = deliveryRepository.findById(claim.deliveryId());
+        if (delivery == null || delivery.getStatus() == DeliveryStatus.SUCCESS || delivery.getStatus() == DeliveryStatus.FAILED) return null;
+        Event event = eventRepository.findById(delivery.getEventId());
+        return event == null ? null : event.getTenantId();
+    }
+
     public TenantPosition handle(ClaimedDelivery claim) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
         String deliveryId = claim.deliveryId();
@@ -392,7 +400,7 @@ public class DeliveryHandler {
                 delivery.getNextRetryAt(), result.getLatencyMs(), safe(delivery.getTraceId()), safe(reason));
         // The retry transaction releases dispatched attempts. An unsent head
         // must retain its position when we remove the processing claim.
-        return TenantPosition.RETAIN;
+        return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.RETRY_COMMITTED : TenantPosition.RETAIN;
     }
 
     private void markFailed(ClaimedDelivery claim, Delivery delivery, String errorMessage,

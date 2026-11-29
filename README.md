@@ -32,6 +32,7 @@ cycles-server-admin                    cycles-server (runtime)
                ▼
 Redis ──BLMOVE──► cycles-server-events (DispatchLoop)
                     │
+                    ├── Admit to a tenant send queue; publish its head to dispatch:send:ready
                     ├── DeliveryHandler: load delivery + event + subscription
                     ├── WebhookUrlGuard: delivery-time SSRF re-validation against
                     │     built-in baseline + config:webhook-security
@@ -41,7 +42,7 @@ Redis ──BLMOVE──► cycles-server-events (DispatchLoop)
                     ├── On success: mark SUCCESS, reset consecutive failures
                     ├── On failure + retries left: exponential backoff → RETRYING
                     ├── On failure + retries exhausted: FAILED + increment consecutive failures
-                    ├── Ack: LREM dispatch:processing only after state/retry is durable
+                    ├── Ack: advance the tenant send queue after the outcome is durable
                      └── When consecutive failures exceed threshold: subscription → DISABLED
 ```
 
@@ -125,7 +126,7 @@ REDIS_HOST=localhost REDIS_PORT=6379 WEBHOOK_SECRET_ENCRYPTION_KEY="" \
 | `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` | 180000 | Minimum age before an in-flight `dispatch:processing` delivery is considered stale and requeued. Startup requires it to exceed both `DISPATCH_ORDERING_LEASE_MS` and the pending-plus-HTTP timeout duration. |
 | `DISPATCH_PROCESSING_RECOVERY_INTERVAL_MS` | 30000 | Periodic stale-processing recovery interval; prevents quick-restart orphans from remaining stranded |
 | `DISPATCH_FAILED_MAX_LEN` | 10000 | Maximum newest corrupt-delivery quarantine entries retained in `dispatch:failed`. |
-| `DISPATCH_ORDERING_LEASE_MS` | 120000 | Fleet-wide claim/send lease that preserves initial-claim FIFO order. Must exceed BLMOVE plus HTTP timeouts; replicas provide failover, not webhook throughput. |
+| `DISPATCH_ORDERING_LEASE_MS` | 120000 | Serializes ingress admission into tenant queues. Workers release it before sending HTTP. Keep above the configured claim and HTTP timeouts. |
 | `DISPATCH_ORDERING_CONTENTION_BACKOFF_MS` | 500 | Bounded randomized delay after a global dispatch-lease miss; prevents idle replicas from hammering Redis. |
 | `DISPATCH_EVENT_OUTBOX_POLL_INTERVAL_MS` / `DISPATCH_EVENT_OUTBOX_BATCH_SIZE` | 1000 / 25 | Poll interval and bounded batch for durable dispatcher-generated meta-events. |
 | `DISPATCH_EVENT_OUTBOX_CLAIM_LEASE_MS` / `DISPATCH_EVENT_OUTBOX_RETRY_DELAY_MS` | 30000 / 5000 | Per-task publication lease and retry deferral for dispatcher meta-events. |
@@ -276,6 +277,9 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatch:processing:claimed_at` | ZSET | Events (ZADD/ZREM) | Events recovery | Claim timestamps used to recover only stale in-flight deliveries |
 | `dispatch:processing:claim_owner` | HASH | Events claim Lua | Events ack/recovery Lua | Per-delivery claim generation; a stale worker cannot ack a successor's claim |
 | `dispatch:recovery:staged` | ZSET | Events recovery | Events recovery and ordering lock | Stale IDs awaiting ordered restoration by recorded claim time |
+| `dispatch:send:tenant:{tenantId}` / `dispatch:send:members` | LIST / HASH | Events admission | Events senders | Ordered send backlog and delivery-to-queue membership |
+| `dispatch:send:ready` | LIST | Events admission, completion and recovery | Events senders | One eligible head per ready tenant |
+| `dispatch:sending` / `dispatch:sending:claim_owner` / `dispatch:sending:claimed_at` | LIST / HASH / ZSET | Events senders | Events completion and recovery | Active sends, fenced ownership and recovery deadlines |
 | `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
 | `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
 | `dispatch:retry` | ZSET | Events (ZADD) | Events (ZRANGEBYSCORE) | Retry queue (score = timestamp) |
@@ -296,7 +300,7 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-One Redis lease serializes claims and sends across replicas. At the default 30-second HTTP timeout, throughput is about two deliveries per minute if every receiver takes the full timeout to return headers. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Completing a head wakes its successor behind other ready tenants. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
 
 Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
 

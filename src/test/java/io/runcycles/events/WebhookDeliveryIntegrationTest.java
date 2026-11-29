@@ -338,7 +338,7 @@ class WebhookDeliveryIntegrationTest {
                     .untilAsserted(() -> assertThat(jedis.lrange(fifo, 0, -1)).containsExactly(head, follower));
 
             String[] drainKeys = {"dispatch:pending", "dispatch:processing", "dispatch:retry",
-                    "dispatch:recovery:staged", "dispatch:ordering:members"};
+                    "dispatch:recovery:staged", "dispatch:ordering:members", "dispatch:send:members"};
             assertThat(jedis.exists(drainKeys)).isPositive();
             jedis.zadd("dispatch:retry", System.currentTimeMillis(), retry);
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))

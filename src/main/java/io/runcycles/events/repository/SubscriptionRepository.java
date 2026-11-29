@@ -185,7 +185,7 @@ public class SubscriptionRepository {
                         EventRepository.dispatcherOutboxTaskKey(deliveryFailedEventTask.taskId()),
                         EventRepository.DISPATCHER_OUTBOX_PENDING_KEY,
                         EventRepository.dispatcherOutboxTaskKey(disableEventTask.taskId()),
-                        DeliveryQueueRepository.PROCESSING_CLAIM_OWNER_KEY);
+                        claim.ownerKey());
                 java.util.List<String> args = java.util.List.of(
                         currentDelivery,
                         failedDeliveryJson,
@@ -266,7 +266,7 @@ public class SubscriptionRepository {
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
                         java.util.List.of(deliveryKey, subscriptionKey,
-                                DeliveryQueueRepository.PROCESSING_CLAIM_OWNER_KEY),
+                                claim.ownerKey()),
                         java.util.List.of(currentDelivery, successfulDeliveryJson,
                                 subscriptionFound ? "1" : "0",
                                 subscriptionFound ? currentSubscription : "",
