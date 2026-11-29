@@ -20,7 +20,7 @@ import redis.clients.jedis.exceptions.JedisDataException;
 public class DeliveryRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(DeliveryRepository.class);
-    private static final String WRITE_OWNED_DELIVERY_LUA = """
+    private static final String CHECK_OWNED_DELIVERY_LUA = """
             if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return -1 end
             local current = redis.call('GET', KEYS[1])
             if not current then return -2 end
@@ -29,20 +29,25 @@ public class DeliveryRepository {
             local status = decoded['status']
             if status == 'SUCCESS' or status == 'FAILED' then return -3 end
             if status ~= 'PENDING' and status ~= 'RETRYING' then return -4 end
+            """;
+
+    private static final String WRITE_DELIVERY_LUA = """
             redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
             """;
 
-    private static final String UPDATE_OWNED_LUA = WRITE_OWNED_DELIVERY_LUA + "return 1";
+    private static final String UPDATE_OWNED_LUA = CHECK_OWNED_DELIVERY_LUA + WRITE_DELIVERY_LUA + "return 1";
 
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
-            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + WRITE_OWNED_DELIVERY_LUA + """
+            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + CHECK_OWNED_DELIVERY_LUA + """
+            local lane, successor = prepare_finish(ARGV[6], KEYS[8], KEYS[9], ARGV[2])
+            """ + WRITE_DELIVERY_LUA + """
             redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
             if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
             if ARGV[6] == 'SEND' then
               redis.call('LREM', KEYS[6], 1, ARGV[2])
               redis.call('ZREM', KEYS[7], ARGV[2])
               redis.call('HDEL', KEYS[2], ARGV[2])
-              finish_send(KEYS[8], KEYS[9], ARGV[2])
+              finish_send(lane, successor, KEYS[8], KEYS[9], ARGV[2])
             end
             return 1
             """;

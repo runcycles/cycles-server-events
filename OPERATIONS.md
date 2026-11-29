@@ -510,7 +510,7 @@ attempts have stopped.
    honors configured ranges plus the unspecified-address check.
 3. Affected deliveries move to `dispatch:retry` for the recovery idle window.
    If Redis was unavailable during that handoff, check `dispatch:processing` for
-   claims awaiting recovery. The worker resumes delivery automatically. Once the event tenant is known, inspect the head with `LINDEX dispatch:ordering:tenant:{tenantId} 0`. A deferred head holds subsequent deliveries for that tenant until its first HTTP attempt begins sending the body, receives a response, or reaches a terminal state. A transient read failure before tenant identification can leave a first attempt in processing until stale recovery.
+   claims awaiting recovery. The worker resumes delivery automatically. Once the event tenant is known, inspect the head with `LINDEX dispatch:ordering:tenant:{tenantId} 0`. A deferred head holds subsequent deliveries for that tenant until its first HTTP attempt begins sending the body, receives a response, or reaches a terminal state. On a transient tenant lookup or handoff failure, the worker returns its claim to the front of `dispatch:pending` and backs off before polling again. A crash or a failed return leaves the claim in `dispatch:processing` for stale recovery.
 
 ### Symptom: corrupt delivery in the quarantine
 

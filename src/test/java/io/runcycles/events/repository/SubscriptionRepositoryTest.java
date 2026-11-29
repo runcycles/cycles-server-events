@@ -371,7 +371,7 @@ class SubscriptionRepositoryTest {
         String currentDelivery = "{\"delivery_id\":\"del-1\",\"status\":\"PENDING\"}";
         String currentSubscription = """
                 {"subscription_id":"sub-1","status":"ACTIVE","consecutive_failures":4,
-                 "name":"preserved","last_failure_at":"2026-07-14T00:00:00Z"}
+                 "name":"preserved","last_triggered_at":null,"last_success_at":"invalid","last_failure_at":"2026-07-14T00:00:00Z"}
                 """.strip();
         when(jedis.get("delivery:del-1")).thenReturn(currentDelivery);
         when(jedis.get("webhook:sub-1")).thenReturn(currentSubscription);
@@ -394,6 +394,28 @@ class SubscriptionRepositoryTest {
         assertThat(updated.path("last_success_at").asText()).isEqualTo(now.toString());
         assertThat(updated.path("last_failure_at").asText()).isEqualTo("2026-07-14T00:00:00Z");
         assertThat(updated.path("name").asText()).isEqualTo("preserved");
+    }
+
+    @Test
+    void successRetriesAgainstTheLatestSubscriptionTimestamps() throws Exception {
+        var success = successfulDelivery();
+        Instant occurredAt = Instant.parse("2026-07-15T12:00:00Z");
+        String newer = "2026-07-15T08:00:00.001-04:00";
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
+        when(jedis.get("webhook:sub-1")).thenReturn("{}", """
+                {"last_triggered_at":"%s","last_success_at":"2026-07-15T11:59:59Z"}
+                """.formatted(newer));
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(0L, 1L);
+
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, occurredAt)
+                .applied()).isTrue();
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<String>> args = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(jedis, times(2)).eval(anyString(), anyList(), args.capture());
+        JsonNode committed = objectMapper.readTree(args.getValue().get(4));
+        assertThat(committed.path("last_triggered_at").textValue()).isEqualTo(newer);
+        assertThat(committed.path("last_success_at").textValue()).isEqualTo(occurredAt.toString());
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.runcycles.events.repository;
 
 import static io.runcycles.events.logging.LogSanitizer.safe;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -167,8 +168,8 @@ public class SubscriptionRepository {
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
                     disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
-                    sub.put("last_triggered_at", occurredAt.toString());
-                    sub.put("last_failure_at", occurredAt.toString());
+                    putLatestTimestamp(sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());
                         if (disableEventTask.event().getData() != null) {
@@ -260,8 +261,8 @@ public class SubscriptionRepository {
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
                     sub.put("consecutive_failures", 0);
-                    sub.put("last_triggered_at", occurredAt.toString());
-                    sub.put("last_success_at", occurredAt.toString());
+                    putLatestTimestamp(sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(sub, "last_success_at", occurredAt);
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
@@ -290,6 +291,19 @@ public class SubscriptionRepository {
                     safe(successfulDelivery.getDeliveryId()), safe(subscriptionId), occurredAt, e);
             throw new IllegalStateException("Failed to finalize webhook delivery success", e);
         }
+    }
+
+    private void putLatestTimestamp(ObjectNode row, String field, Instant occurredAt) {
+        JsonNode previous = row.get(field);
+        if (previous != null) {
+            try {
+                Instant stored = objectMapper.treeToValue(previous, Instant.class);
+                if (stored != null && !occurredAt.isAfter(stored)) return;
+            } catch (JsonProcessingException invalidTimestamp) {
+                // Replace a malformed legacy value with this known occurrence time.
+            }
+        }
+        row.put(field, occurredAt.toString());
     }
 
     private ObjectNode requireObject(String json) throws Exception {

@@ -1,5 +1,11 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Dispatch ownership and recovery fixes
+
+Concrete subscriptions require an exact match with the tenant on the source event before each send. System subscriptions retain cross-tenant delivery. Subscription success, failure and trigger timestamps retain the latest occurrence when sends complete out of order.
+
+Admission returns a failed lookup or handoff to the front of pending under its claim token. Replaying an interrupted handoff completes the original tenant lane. Send claims move the ready ID only after recording ownership. Redis regression tests cover command failures, FIFO order after repair, stale claim rejection and out-of-order subscription updates. The Docker-backed verification profile passed all 616 tests with 97.98% line coverage and 96.44% branch coverage.
+
 ## 2026-11-29 — Bounded concurrent tenant sends
 
 Each replica defaults to four concurrent sends. Redis exposes only one head per tenant across the fleet. The scheduler claims only when a local slot is available and waits for accepted sends during graceful shutdown. New admissions wake a local sender immediately. A periodic poll picks up work admitted by another replica, retries and successors. A Redis-backed HTTP test holds one response open and verifies another tenant completes while the held tenant's follower waits.

@@ -18,6 +18,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -25,6 +26,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisDataException;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -36,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers
 class RedisAtomicityIntegrationTest {
@@ -60,6 +63,106 @@ class RedisAtomicityIntegrationTest {
         if (pool != null) pool.close();
     }
 
+    @BeforeEach
+    void resetTestDatabase() {
+        try (var jedis = pool.getResource()) {
+            jedis.flushDB();
+        }
+    }
+
+    @Test
+    void admissionReplayCompletesPartialHandoffAndPreservesFifo() {
+        var queue = new DeliveryQueueRepository(pool);
+        String lane = "dispatch:send:tenant:original";
+        try (var jedis = pool.getResource()) {
+            jedis.lpush("dispatch:pending", "first", "second");
+            var original = queue.claimPending(1);
+            jedis.set("dispatch:send:ready", "wrong type");
+            assertThatThrownBy(() -> queue.enqueueForSend(original, "original"))
+                    .isInstanceOf(JedisDataException.class);
+            assertThat(queue.returnAdmissionToFront(original)).isTrue();
+            assertThat(queue.tryAcquireOrderingLock("retry", 1000)).isTrue();
+
+            jedis.del("dispatch:send:ready");
+            var retry = queue.claimPending(1);
+            assertThat(retry.deliveryId()).isEqualTo("first");
+            assertThat(queue.returnAdmissionToFront(original)).isFalse();
+            assertThat(queue.enqueueForSend(retry, "changed")).isTrue();
+            assertThat(queue.returnAdmissionToFront(retry)).isFalse();
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "original")).isFalse();
+            assertThat(jedis.lrange(lane, 0, -1)).containsExactly("first", "second");
+            assertThat(jedis.lrange("dispatch:send:ready", 0, -1)).containsExactly("first");
+
+            var head = queue.claimReady();
+            assertThat(head.deliveryId()).isEqualTo("first");
+            // Re-admitting an active head must not expose a second send generation.
+            jedis.rpush("dispatch:pending", "first");
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "changed")).isFalse();
+            assertThat(queue.claimReady()).isNull();
+            jedis.set("dispatch:send:ready", "wrong type");
+            assertThatThrownBy(() -> queue.ack(head)).isInstanceOf(JedisDataException.class);
+            jedis.del("dispatch:send:ready");
+            assertThat(queue.ack(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(follower.deliveryId()).isEqualTo("second");
+            assertThat(queue.ack(follower)).isTrue();
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void failedSendClaimRetainsOneReadyCopyThroughRepairAndRecovery() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String broken : List.of("dispatch:sending", "dispatch:sending:claimed_at",
+                    "dispatch:sending:claim_owner")) {
+                jedis.lpush("dispatch:pending", "head");
+                queue.enqueueForSend(queue.claimPending(1), "tenant");
+                jedis.set(broken, "wrong type");
+                assertThatThrownBy(queue::claimReady).isInstanceOf(JedisDataException.class);
+                assertThat(jedis.lrange("dispatch:send:ready", 0, -1)).containsExactly("head");
+
+                jedis.del(broken);
+                assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo("head");
+                assertThat(queue.claimReady()).isNull();
+                assertThat(queue.ack(send)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void sharedSubscriptionTimestampsUseOccurrenceOrderAcrossOutcomes() throws Exception {
+        var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
+        var base = Instant.parse("2026-11-29T00:00:00Z");
+        try (var jedis = pool.getResource()) {
+            jedis.set("webhook:shared", "{\"tenant_id\":\"__system__\",\"status\":\"ACTIVE\"}");
+            for (int millis : List.of(900, 800, 0, 100)) {
+                String id = "shared-" + millis;
+                boolean success = millis == 900 || millis == 0;
+                var occurredAt = base.plusMillis(millis);
+                var claim = new ClaimedDelivery(id, "owner", DeliveryQueueRepository.Stage.SEND);
+                jedis.hset(claim.ownerKey(), id, claim.claimToken());
+                jedis.set("delivery:" + id, "{\"status\":\"PENDING\"}");
+                var delivery = Delivery.builder().deliveryId(id).subscriptionId("shared")
+                        .status(success ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED).build();
+                if (success) {
+                    assertThat(subscriptions.finalizeDeliverySuccess("shared", claim, delivery, occurredAt)
+                            .applied()).isTrue();
+                } else {
+                    assertThat(subscriptions.finalizeDeliveryFailure("shared", claim, delivery, occurredAt, 10,
+                            DispatcherEventTask.create("disable-" + id, new Event()),
+                            DispatcherEventTask.create("failure-" + id, new Event())).applied()).isTrue();
+                }
+            }
+            JsonNode row = mapper.readTree(jedis.get("webhook:shared"));
+            assertThat(row.path("last_triggered_at").textValue()).isEqualTo(base.plusMillis(900).toString());
+            assertThat(row.path("last_success_at").textValue()).isEqualTo(base.plusMillis(900).toString());
+            assertThat(row.path("last_failure_at").textValue()).isEqualTo(base.plusMillis(800).toString());
+        }
+    }
+
     @Test
     void retryCommitFinishesTheSendClaimAndWakesExactlyOneFollower() throws Exception {
         var queue = new DeliveryQueueRepository(pool);
@@ -78,6 +181,11 @@ class RedisAtomicityIntegrationTest {
             long due = System.currentTimeMillis() + 60_000;
             row.setStatus(DeliveryStatus.RETRYING);
             row.setNextRetryAt(Instant.ofEpochMilli(due));
+            jedis.set("dispatch:send:ready", "wrong type");
+            assertThatThrownBy(() -> store.updateOwnedAndScheduleRetry(row, send, due, true))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(store.findById("send-commit").getStatus()).isEqualTo(DeliveryStatus.PENDING);
+            jedis.del("dispatch:send:ready");
             assertThat(store.updateOwnedAndScheduleRetry(row, send, due, true)).isTrue();
             assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
             assertThat(queue.ack(send)).isFalse();

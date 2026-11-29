@@ -865,8 +865,9 @@ class DeliveryHandlerTest {
     void validator_warningOnMalformedEvent_doesNotBlockDelivery() {
         Delivery delivery = pendingDelivery();
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
-        // Malformed event: missing required tenant_id + source
+        // The source is missing, but the event belongs to this subscription.
         Event malformed = Event.builder()
+                .tenantId("t-1")
                 .eventId("evt-1")
                 .eventType("tenant.created")
                 .category("tenant")
@@ -1342,6 +1343,25 @@ class DeliveryHandlerTest {
         Delivery d = pendingDelivery();
         d.setEventType("api_key.revoked");
         return d;
+    }
+
+    @Test
+    void tenantEventForADifferentOwnerFailsBeforeContactingTheEndpoint() {
+        var delivery = pendingDelivery();
+        var event = testEvent();
+        event.setTenantId("t-2");
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(event);
+        when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
+
+        handler.handle(claimed("del-1"));
+
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        verify(deliveryRepository).updateOwned(delivery, claimed("del-1"));
+        verifyNoInteractions(urlGuard, transport);
+        verify(subscriptionRepository, never()).getSigningSecret(anyString());
+        assertThat(counter(CyclesMetrics.DELIVERY_BOUNDARY_SKIPPED,
+                "tenant", "t-1", "event_type", "tenant.created", "category", "tenant")).isOne();
     }
 
     @Test

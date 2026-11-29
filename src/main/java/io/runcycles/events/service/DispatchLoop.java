@@ -96,6 +96,13 @@ public class DispatchLoop {
                         return queueRepository.enqueueForSend(claim, deliveryHandler.routingTenant(claim));
                     } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
                         quarantine(claim, corrupt);
+                    } catch (RuntimeException unavailable) {
+                        try {
+                            queueRepository.returnAdmissionToFront(claim);
+                        } catch (RuntimeException requeueFailure) {
+                            unavailable.addSuppressed(requeueFailure);
+                        }
+                        throw unavailable;
                     }
                 }
             } finally {

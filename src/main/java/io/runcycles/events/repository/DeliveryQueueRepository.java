@@ -39,13 +39,21 @@ public class DeliveryQueueRepository {
 
     // Each ready ID is the head of one tenant. Its successor joins behind other ready tenants.
     static final String FINISH_SEND_LUA = """
-            local function finish_send(members, ready, id)
+            -- Read the lane and validate the wake destination before clearing claim ownership.
+            local function prepare_finish(stage, members, ready, id)
+              if stage ~= 'SEND' then return end
               local lane = redis.call('HGET', members, id)
               if lane and redis.call('LINDEX', lane, 0) == id then
+                local successor = redis.call('LINDEX', lane, 1)
+                if successor then redis.call('LLEN', ready) end
+                return lane, successor
+              end
+            end
+            local function finish_send(lane, successor, members, ready, id)
+              if lane then
+                if successor then redis.call('LPUSH', ready, successor) end
                 redis.call('LPOP', lane)
                 redis.call('HDEL', members, id)
-                local next_id = redis.call('LINDEX', lane, 0)
-                if next_id then redis.call('LPUSH', ready, next_id) end
               end
             end
             """;
@@ -110,11 +118,12 @@ public class DeliveryQueueRepository {
 
     private static final String ACK_PROCESSING_LUA = FINISH_SEND_LUA + ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
+            local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1])
             local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
             redis.call('ZREM', KEYS[2], ARGV[1])
             redis.call('HDEL', KEYS[3], ARGV[1])
             if removed > 0 and ARGV[3] == 'RELEASE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
-            if ARGV[4] == 'SEND' then finish_send(KEYS[6], KEYS[7], ARGV[1]) end
+            finish_send(lane, successor, KEYS[6], KEYS[7], ARGV[1])
             return removed
             """;
 
@@ -125,6 +134,7 @@ public class DeliveryQueueRepository {
               redis.call('HDEL', KEYS[4], ARGV[1])
               return 0
             end
+            local lane, successor = prepare_finish(ARGV[7], KEYS[9], KEYS[10], ARGV[1])
             local payload = ''
             if redis.call('TYPE', KEYS[5]).ok == 'string' then payload = redis.call('GET', KEYS[5]) end
             local dead_letter = cjson.encode({
@@ -141,7 +151,7 @@ public class DeliveryQueueRepository {
             redis.call('LREM', KEYS[2], 1, ARGV[1])
             redis.call('ZREM', KEYS[8], ARGV[1])
             advance_head(KEYS[6], KEYS[7], ARGV[1])
-            if ARGV[7] == 'SEND' then finish_send(KEYS[9], KEYS[10], ARGV[1]) end
+            finish_send(lane, successor, KEYS[9], KEYS[10], ARGV[1])
             return 1
             """;
 
@@ -343,11 +353,12 @@ public class DeliveryQueueRepository {
                       local ok, delivery = pcall(cjson.decode, raw)
                       if not ok or type(delivery) ~= 'table' or delivery.status ~= 'RETRYING' then return 0 end
                     end
+                    local lane, successor = prepare_finish(ARGV[4], KEYS[7], KEYS[8], ARGV[1])
                     redis.call('ZADD', KEYS[4], 'NX', ARGV[3], ARGV[1])
                     redis.call('LREM', KEYS[1], 1, ARGV[1])
                     redis.call('ZREM', KEYS[2], ARGV[1])
                     redis.call('HDEL', KEYS[3], ARGV[1])
-                    if ARGV[4] == 'SEND' then finish_send(KEYS[7], KEYS[8], ARGV[1]) end
+                    finish_send(lane, successor, KEYS[7], KEYS[8], ARGV[1])
                     return 1
                     """, List.of(claim.processingKey(), claim.timeKey(), claim.ownerKey(), RETRY_KEY,
                             TENANT_MEMBERS_KEY, "delivery:" + claim.deliveryId(), SEND_MEMBERS, READY_KEY),
@@ -402,24 +413,52 @@ public class DeliveryQueueRepository {
         }
     }
 
+    /** Restore the oldest admission for the next poll, provided this generation still owns it. */
+    public boolean returnAdmissionToFront(ClaimedDelivery claim) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            Object moved = jedis.eval("""
+                    if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2]
+                       or redis.call('LINDEX', KEYS[1], -1) ~= ARGV[1] then return 0 end
+                    redis.call('ZREM', KEYS[2], ARGV[1])
+                    redis.call('LMOVE', KEYS[1], KEYS[4], 'RIGHT', 'RIGHT')
+                    redis.call('HDEL', KEYS[3], ARGV[1])
+                    return 1
+                    """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY, PENDING_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken()));
+            return Long.valueOf(1L).equals(moved);
+        }
+    }
+
     /** Transfer the sole ingress claim into its tenant FIFO before admitting another ID. */
     public boolean enqueueForSend(ClaimedDelivery claim, String tenantId) {
         try (Jedis jedis = jedisPool.getResource()) {
             Object ready = jedis.eval("""
-                    if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
-                    local ready = 0
-                    if redis.call('HSETNX', KEYS[4], ARGV[1], KEYS[5]) == 1 then
-                      if redis.call('RPUSH', KEYS[5], ARGV[1]) == 1 then
-                        redis.call('LPUSH', KEYS[6], ARGV[1])
-                        ready = 1
-                      end
+                    local id = ARGV[1]
+                    if redis.call('HGET', KEYS[3], id) ~= ARGV[2]
+                       or redis.call('LINDEX', KEYS[1], -1) ~= id then return 0 end
+                    -- Validate the remaining ingress metadata before publishing work.
+                    redis.call('ZSCORE', KEYS[2], id)
+                    local wake = 0
+                    local lane = redis.call('HGET', KEYS[4], id)
+                    if lane then
+                      -- A duplicate admission or a replay after a Lua command failed.
+                      -- Complete only the missing steps in the originally selected lane.
+                      if not redis.call('LPOS', lane, id) then redis.call('RPUSH', lane, id) end
+                      if redis.call('LINDEX', lane, 0) == id and not redis.call('LPOS', KEYS[6], id)
+                         and not redis.call('LPOS', KEYS[7], id) then wake = 1 end
+                    else
+                      lane = KEYS[5]
+                      if redis.call('LLEN', lane) == 0 then wake = 1 end
+                      redis.call('HSET', KEYS[4], id, lane)
+                      redis.call('RPUSH', lane, id)
                     end
-                    redis.call('LREM', KEYS[1], 1, ARGV[1])
-                    redis.call('ZREM', KEYS[2], ARGV[1])
-                    redis.call('HDEL', KEYS[3], ARGV[1])
-                    return ready
+                    if wake == 1 then redis.call('LPUSH', KEYS[6], id) end
+                    redis.call('RPOP', KEYS[1])
+                    redis.call('ZREM', KEYS[2], id)
+                    redis.call('HDEL', KEYS[3], id)
+                    return wake
                     """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY,
-                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY),
+                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY, SENDING_KEY),
                     List.of(claim.deliveryId(), claim.claimToken()));
             return Long.valueOf(1L).equals(ready);
         }
@@ -429,12 +468,12 @@ public class DeliveryQueueRepository {
         String token = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
             Object id = jedis.eval("""
-                    local id = redis.call('RPOP', KEYS[1])
+                    local id = redis.call('LINDEX', KEYS[1], -1)
                     if not id then return nil end
-                    redis.call('LPUSH', KEYS[2], id)
+                    -- Metadata can be overwritten on replay. Move the only ready copy last.
                     redis.call('ZADD', KEYS[3], ARGV[2], id)
                     redis.call('HSET', KEYS[4], id, ARGV[1])
-                    return id
+                    return redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
                     """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS),
                     List.of(token, Long.toString(System.currentTimeMillis())));
             return id == null ? null : new ClaimedDelivery((String) id, token, Stage.SEND);
@@ -446,14 +485,19 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             return (long) jedis.eval("""
                     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+                    local moved = 0
                     for _, id in ipairs(ids) do
-                      redis.call('LREM', KEYS[1], 1, id)
-                      redis.call('ZREM', KEYS[2], id)
+                      -- A failed LMOVE already left the ID ready. Only restore an actual send.
+                      if redis.call('LPOS', KEYS[1], id) then
+                        redis.call('ZREM', KEYS[5], id)
+                        redis.call('LPUSH', KEYS[4], id)
+                        redis.call('LREM', KEYS[1], 1, id)
+                        moved = moved + 1
+                      end
                       redis.call('HDEL', KEYS[3], id)
-                      redis.call('ZREM', KEYS[5], id)
-                      redis.call('LPUSH', KEYS[4], id)
+                      redis.call('ZREM', KEYS[2], id)
                     end
-                    return #ids
+                    return moved
                     """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY),
                     List.of(Long.toString(cutoff), Integer.toString(RECOVERY_SCAN_LIMIT)));
         }

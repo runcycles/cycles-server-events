@@ -35,7 +35,7 @@ import java.util.Set;
  * ({@code fromValue(...) == null → "unknown, ignore"}) would let such a value
  * slip through whenever the OTHER dimension happened to be tenant-accessible.
  *
- * <p>Instead, for a concrete-tenant subscription the delivery is ALLOWED only if
+ * <p>Instead, for a concrete-tenant subscription the delivery requires a matching event tenant, and
  * <b>every SUPPLIED (non-null) selector dimension is POSITIVELY tenant-accessible
  * by raw string</b>, AND <b>at least one dimension positively classifies</b>:
  * <ul>
@@ -133,12 +133,16 @@ public final class WebhookOwnershipBoundary {
      *
      * @param eventTypeValue       the event's {@code event_type} wire value
      * @param categoryValue        the event's {@code category} wire value
+     * @param eventTenantId        the tenant on the reloaded source event
      * @param subscriptionTenantId the OWNING tenant of the target subscription
      */
     public static boolean isBlocked(String eventTypeValue, String categoryValue,
-                                    String subscriptionTenantId) {
+                                    String eventTenantId, String subscriptionTenantId) {
         if (isSystemOwner(subscriptionTenantId)) {
             return false; // system-owned subs legitimately receive admin-only events
+        }
+        if (subscriptionTenantId.isBlank() || !subscriptionTenantId.equals(eventTenantId)) {
+            return true;
         }
         // Concrete owner: fail-closed per SUPPLIED dimension, raw-string allowlist.
         boolean typeTenant = isTenantAccessibleType(eventTypeValue);
