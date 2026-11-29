@@ -20,12 +20,12 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
-## [0.2.0] — 2026-11-28
+## [0.1.25.27] — 2026-11-28
 
 - Webhook workers preserve each tenant’s first-attempt order across pre-send failures and crash recovery. Once a request starts sending, a lost reply schedules a retry and lets the next delivery proceed.
 - Invalid queue IDs and corrupt delivery or event records enter the bounded `dispatch:failed` queue and increment the quarantine counter. A missing `attempted_at` now flags a corrupt delivery.
 - Webhook workers act on the final HTTP status without waiting for the response body. Evidence workers can process up to 32 records per scheduled invocation.
-- Stop legacy dispatch workers before starting 0.2.0 workers. For exact ordering across the cutover, pause producers and drain the old queues first. Redis permissions and drain checks are in the [upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers).
+- Stop legacy dispatch workers before starting 0.1.25.27 workers. For exact ordering across the cutover, pause producers and drain the old queues first. Redis permissions and drain checks are in the [upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers).
 
 ## [0.1.25.26] — 2026-11-26
 
