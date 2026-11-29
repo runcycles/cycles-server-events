@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from redis import Redis
 
 
-TENANTS = 8
+TENANTS = int(os.getenv("LOAD_TENANTS", "8"))
 WORK_KEYS = (
     "dispatch:pending", "dispatch:processing", "dispatch:retry",
     "dispatch:recovery:staged", "dispatch:ordering:members", "dispatch:failed",
@@ -119,12 +119,15 @@ def trial(db, receiver, label, count, rate, slow_ms):
         if (data["status"], data["attempts"], data["response_status"]) != ("SUCCESS", 1, 204):
             raise ValueError(f"{label}: unexpected final delivery state: {data}")
 
-    # Use the same seven tenants for both samples. Time stops when the receiver
+    # Exclude tenant zero in both samples. Time stops when the receiver
     # has read the POST, before any artificial delay or Redis acknowledgement.
     healthy_ms = [(received - enqueued[event]) * 1000 for event, received in receipts
                   if tenant_by_event[event] != 0]
+    healthy_received = [received for event, received in receipts if tenant_by_event[event] != 0]
     result = {
-        "trial": label, "count": count, "target_per_s": rate, "slow_ms": slow_ms,
+        "trial": label, "count": count, "target_per_s": rate, "slow_ms": slow_ms, "tenants": TENANTS,
+        "healthy_received_per_s": round(len(healthy_received) / (max(healthy_received) - started), 2),
+        "healthy_pending_at_last_enqueue": sum(t > offered_until for t in healthy_received),
         "offered_per_s": round((count - 1) / (enqueued[expected[-1]] - enqueued[expected[0]]), 2),
         "completed_per_s": round(count / (drained - started), 2),
         "healthy_p50_ms": round(percentile(healthy_ms, 50), 1),
@@ -134,6 +137,9 @@ def trial(db, receiver, label, count, rate, slow_ms):
         "drain_after_input_s": round(drained - offered_until, 2),
     }
     print(json.dumps(result), flush=True)
+    target_ms = float(os.getenv("LOAD_HEALTHY_P95_LIMIT_MS", "0"))
+    if label != "warmup" and target_ms > 0 and percentile(healthy_ms, 95) > target_ms:
+        raise ValueError(f"{label}: healthy p95 exceeds {target_ms} ms")
 
 
 def main():
@@ -141,8 +147,8 @@ def main():
     rate = float(os.environ["LOAD_RATE"])
     repeats = int(os.environ["LOAD_REPEATS"])
     slow_ms = int(os.environ["LOAD_SLOW_MS"])
-    if count < TENANTS or not math.isfinite(rate) or rate < 0 or repeats < 1 or not 0 < slow_ms < 30000:
-        raise ValueError("Require count >= 8, finite rate >= 0, repeats >= 1 and 0 < slow_ms < 30000")
+    if not 2 <= TENANTS <= count or not math.isfinite(rate) or rate < 0 or repeats < 1 or not 0 < slow_ms < 30000:
+        raise ValueError("Require 2 <= tenants <= count, finite rate >= 0, repeats >= 1 and 0 < slow_ms < 30000")
     db = Redis(host="redis", decode_responses=True, socket_timeout=5)
     db.set("config:webhook-security", '{"allow_http":true,"blocked_cidr_ranges":[]}')
     with ThreadingHTTPServer(("", 8080), Receiver) as receiver:
@@ -150,7 +156,7 @@ def main():
         receiver.lock = threading.Lock()
         threading.Thread(target=receiver.serve_forever, daemon=True).start()
         try:
-            trial(db, receiver, "warmup", 32, 0, 0)
+            trial(db, receiver, "warmup", max(32, TENANTS), 0, 0)
             for repeat in range(1, repeats + 1):
                 # Alternate phase order to reduce bias from JVM warmup.
                 for delay in ((0, slow_ms) if repeat % 2 else (slow_ms, 0)):

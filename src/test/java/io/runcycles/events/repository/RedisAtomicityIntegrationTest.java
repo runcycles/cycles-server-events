@@ -61,6 +61,36 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void retryCommitFinishesTheSendClaimAndWakesExactlyOneFollower() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var store = new DeliveryRepository(pool, mapper);
+        var row = Delivery.builder().deliveryId("send-commit").eventId("evt-send-commit")
+                .subscriptionId("sub-send-commit").attemptedAt(Instant.now()).status(DeliveryStatus.PENDING).build();
+        try (var jedis = pool.getResource()) {
+            jedis.set("delivery:send-commit", mapper.writeValueAsString(row));
+            for (var id : List.of("send-commit", "send-successor")) {
+                jedis.rpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), "commit-tenant");
+            }
+            var send = queue.claimReady();
+            assertThat(send.deliveryId()).isEqualTo("send-commit");
+            assertThat(queue.waitForTenantPredecessor(send, "commit-tenant", row)).isFalse();
+            long due = System.currentTimeMillis() + 60_000;
+            row.setStatus(DeliveryStatus.RETRYING);
+            row.setNextRetryAt(Instant.ofEpochMilli(due));
+            assertThat(store.updateOwnedAndScheduleRetry(row, send, due, true)).isTrue();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            assertThat(queue.ack(send)).isFalse();
+            assertThat(jedis.zscore("dispatch:retry", "send-commit")).isEqualTo((double) due);
+            var next = queue.claimReady();
+            assertThat(next.deliveryId()).isEqualTo("send-successor");
+            assertThat(queue.ack(next)).isTrue();
+            assertThat(queue.claimReady()).isNull();
+            jedis.zrem("dispatch:retry", "send-commit");
+        }
+    }
+
+    @Test
     void independentTenantsCanBeClaimedWhileACrashedHeadKeepsItsPosition() {
         var queue = new DeliveryQueueRepository(pool);
         try (Jedis jedis = pool.getResource()) {

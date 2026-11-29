@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Bounded concurrent tenant sends
+
+Each replica defaults to four concurrent sends. Redis exposes only one head per tenant across the fleet. The scheduler claims only when a local slot is available and waits for accepted sends during graceful shutdown. New admissions wake a local sender immediately. A periodic poll picks up work admitted by another replica, retries and successors. A Redis-backed HTTP test holds one response open and verifies another tenant completes while the held tenant's follower waits.
+
+The candidate JAR ran on the v0.1.25.27 container runtime with production dispatch settings. At 20 deliveries/s across eight tenants on one replica, the same 60-second slow-receiver scenario measured 6.7 ms healthy p95 (previous release 51.2 s). The healthy tenants received 17.51/s against 17.5/s offered. One healthy request was in transit when input stopped. The slow tenant received 2.5/s against a 2/s service ceiling, and its backlog took 16.86 s to drain. The candidate's all-fast control measured 8.1 ms p95 (previously 5.9 ms).
+
+With two replicas and 16 tenants, the 500 ms receiver was offered 1.25/s. The fleet completed 20.01/s, healthy p95 was 7.1 ms, and the queues drained 0.02 s after the last enqueue. A shorter two-replica overloaded run with eight tenants measured 8.9 ms healthy p95. Across the three deployments, all 5,120 measured deliveries arrived once, in tenant order, and reached SUCCESS on the first attempt. Each measured phase met the 250 ms healthy p95 target.
+
 ## 2026-11-29 — Ordered dispatch admission
 
 Admission resolves the tenant from the source event before releasing its ingress claim. Redis atomically transfers that claim into the tenant's send FIFO, publishes only the head and fences delivery state writes by send generation. Recovery reissues a stale head without disturbing active tenants. Retry commits and acknowledgements wake the next eligible head atomically.

@@ -61,7 +61,7 @@ public class DispatchRecovery {
             long recovered = queueRepository.recoverStaleProcessing(now, recoveryIdleMs)
                     + queueRepository.recoverStaleSends(now - recoveryIdleMs);
             if (recovered > 0) {
-                LOG.warn("Recovered stale webhook deliveries back to pending: recovered={} idle_ms={} trigger={} processing_queue=dispatch:processing pending_queue=dispatch:pending",
+                LOG.warn("Recovered stale webhook admission or send claims: recovered={} idle_ms={} trigger={}",
                         recovered, recoveryIdleMs, trigger);
             }
         } catch (RuntimeException e) {

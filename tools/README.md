@@ -11,17 +11,21 @@ docker compose -p cycles-dispatch-load -f tools/load-test/compose.yaml up --buil
 docker compose -p cycles-dispatch-load -f tools/load-test/compose.yaml down --volumes
 ```
 
-Repeat with `--scale worker=2` to measure replica scaling. Each run warms up with 32 deliveries and then alternates the order of two scenarios across repeats. The producer enqueues round-robin across eight tenants on a fixed schedule independent of completion. All receivers reply immediately in the baseline. In the mixed scenario, tenant zero delays its response headers. Event and subscription setup completes before timing starts.
+To test this checkout, first run `docker build -t cycles-server-events:load-test .` and set `EVENTS_IMAGE=cycles-server-events:load-test` in the Compose environment.
+
+Repeat with `--scale worker=2` to measure replica scaling. Each run warms up with 32 deliveries and then alternates the order of two scenarios across repeats. The producer enqueues round-robin across the configured tenants on a fixed schedule independent of completion. All receivers reply immediately in the baseline. In the mixed scenario, tenant zero delays its response headers. Event and subscription setup completes before timing starts.
 
 | Environment variable | Default | Meaning |
 | --- | ---: | --- |
 | `EVENTS_IMAGE` | `ghcr.io/runcycles/cycles-server-events:0.1.25.27` | Worker image under test |
 | `LOAD_COUNT` | 160 | Deliveries per measured scenario |
+| `LOAD_TENANTS` | 8 | Number of tenants sharing the input evenly. Tenant zero is slow in the mixed phase. |
+| `LOAD_HEALTHY_P95_LIMIT_MS` | 0 | Optional p95 ceiling for healthy tenants. Zero disables the timing assertion. |
 | `LOAD_RATE` | 20 | Target enqueues per second. Set to zero for an unpaced burst. |
 | `LOAD_SLOW_MS` | 500 | Response delay for one tenant in the mixed scenario |
 | `LOAD_REPEATS` | 2 | Number of baseline and mixed pairs |
 
-Each JSON result reports the observed input rate, completions per second across the full run, and time to drain after input stops. Healthy-tenant latency runs from issuing the Redis enqueue to reading the POST body at the receiver. Percentiles use the same seven tenants in both scenarios. The backlog count covers requests the receiver had yet to read when the last enqueue returned. An immediate-response run that keeps up with paced input measures that input rate. Use a burst to measure how fast the worker drains a backlog.
+Each JSON result reports the observed input rate, completions per second across the full run, and time to drain after input stops. Healthy-tenant latency runs from issuing the Redis enqueue to reading the POST body at the receiver. Percentiles exclude tenant zero in both scenarios. The backlog count covers requests the receiver had yet to read when the last enqueue returned. An immediate-response run that keeps up with paced input measures that input rate. Use a burst to measure how fast the worker drains a backlog. Set `LOAD_TENANTS=16` at 20 deliveries/s to offer the slow tenant 1.25/s, below its 2/s ceiling. Set `LOAD_HEALTHY_P95_LIMIT_MS=250` to fail the run if any measured phase exceeds the healthy-tenant latency target.
 
 ## `EvidenceKeygen.java` — CyclesEvidence identity keygen (v0.1)
 
