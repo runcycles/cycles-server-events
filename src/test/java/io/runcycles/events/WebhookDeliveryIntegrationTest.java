@@ -64,6 +64,9 @@ class WebhookDeliveryIntegrationTest {
     private JedisPool jedisPool;
 
     @Autowired
+    private io.runcycles.events.config.CryptoService crypto;
+
+    @Autowired
     private MeterRegistry meterRegistry;
 
     private static final ObjectMapper objectMapper = new ObjectMapper() {{
@@ -76,7 +79,7 @@ class WebhookDeliveryIntegrationTest {
         registry.add("redis.host", redis::getHost);
         registry.add("redis.port", () -> redis.getMappedPort(6379));
         registry.add("redis.password", () -> "");
-        registry.add("webhook.secret.encryption-key", () -> "");
+        registry.add("webhook.secret.encryption-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
         registry.add("webhook.secret.allow-plaintext", () -> "true");
         registry.add("webhook.url-guard.allow-private-networks", () -> "true");
         registry.add("dispatch.pending.timeout-seconds", () -> "1");
@@ -99,11 +102,16 @@ class WebhookDeliveryIntegrationTest {
             captured.put("event_id", exchange.getRequestHeaders().getFirst("X-Cycles-Event-Id"));
             captured.put("event_type", exchange.getRequestHeaders().getFirst("X-Cycles-Event-Type"));
             captured.put("content_type", exchange.getRequestHeaders().getFirst("Content-Type"));
+            captured.put("authorization", exchange.getRequestHeaders().getFirst("Authorization"));
             captured.put("user_agent", exchange.getRequestHeaders().getFirst("User-Agent"));
             captured.put("trace_id", exchange.getRequestHeaders().getFirst("X-Cycles-Trace-Id"));
             captured.put("traceparent", exchange.getRequestHeaders().getFirst("traceparent"));
             captured.put("request_id", exchange.getRequestHeaders().getFirst("X-Request-Id"));
             receivedWebhooks.add(captured);
+            if (exchange.getRequestURI().getPath().equals("/webhook/drop-reply")) {
+                exchange.close();
+                return;
+            }
 
             exchange.sendResponseHeaders(200, 2);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -143,6 +151,8 @@ class WebhookDeliveryIntegrationTest {
             // 1. Write subscription (simulates admin server)
             Map<String, Object> subscription = Map.ofEntries(
                     Map.entry("subscription_id", SUBSCRIPTION_ID),
+                    Map.entry("encrypted_headers", crypto.encrypt(objectMapper.writeValueAsString(
+                            Map.of("Authorization", "Bearer integration-test")))),
                     Map.entry("tenant_id", TENANT_ID),
                     Map.entry("url", "http://localhost:" + webhookPort + "/webhook"),
                     Map.entry("event_types", List.of("tenant.created")),
@@ -184,6 +194,7 @@ class WebhookDeliveryIntegrationTest {
             // 5. Verify webhook received with correct headers
             assertThat(receivedWebhooks).hasSize(1);
             Map<String, String> webhook = receivedWebhooks.get(0);
+            assertThat(webhook.get("authorization")).isEqualTo("Bearer integration-test");
             assertThat(webhook.get("event_id")).isEqualTo(eventId);
             assertThat(webhook.get("event_type")).isEqualTo("tenant.created");
             assertThat(webhook.get("content_type")).isEqualTo("application/json");
@@ -248,59 +259,177 @@ class WebhookDeliveryIntegrationTest {
     @Test
     @Order(3)
     @DisplayName("Delivery without signing secret is retained and fails closed before HTTP")
-    void noSigningSecret_isRetainedForRecovery() throws Exception {
-
+    void missingSigningSecret_defersOnlyItsTenantAndPreservesFirstSendOrder() throws Exception {
         try (Jedis jedis = jedisPool.getResource()) {
-            String unsignedSubId = "whsub_unsigned_001";
-            jedis.set("webhook:" + unsignedSubId, objectMapper.writeValueAsString(Map.ofEntries(
-                    Map.entry("subscription_id", unsignedSubId),
-                    Map.entry("tenant_id", TENANT_ID),
-                    Map.entry("url", "http://localhost:" + webhookPort + "/webhook"),
-                    Map.entry("event_types", List.of("tenant.created")),
-                    Map.entry("status", "ACTIVE"),
-                    Map.entry("disable_after_failures", 10),
-                    Map.entry("consecutive_failures", 0))));
-            jedis.sadd("webhooks:" + TENANT_ID, unsignedSubId);
-            // No signing secret set
+            String first = enqueueTenantDelivery(jedis, TENANT_ID, false);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.zscore("dispatch:retry", first)).isNotNull());
+            assertThat(jedis.get("delivery:" + first)).contains("\"attempts\":0");
 
-            String eventId = "evt_nosig_" + UUID.randomUUID().toString().substring(0, 8);
-            jedis.set("event:" + eventId, objectMapper.writeValueAsString(Map.of(
-                    "event_id", eventId, "event_type", "tenant.created",
-                    "category", "tenant", "timestamp", Instant.now().toString(),
-                    "tenant_id", TENANT_ID, "source", "test")));
+            var missingSecret = meterRegistry.find(CyclesMetrics.DELIVERY_FAILED)
+                    .tags("event_type", "tenant.created", "reason", "missing_signing_secret").counter();
+            assertThat(missingSecret).isNotNull();
+            assertThat(missingSecret.count()).isGreaterThan(0.0);
 
-            String deliveryId = "del_nosig_" + UUID.randomUUID().toString().substring(0, 8);
-            jedis.set("delivery:" + deliveryId, objectMapper.writeValueAsString(Map.of(
-                    "delivery_id", deliveryId, "subscription_id", unsignedSubId,
-                    "event_id", eventId, "event_type", "tenant.created",
-                    "status", "PENDING", "attempted_at", Instant.now().toString(),
-                    "attempts", 0)));
-            jedis.lpush("dispatch:pending", deliveryId);
+            String second = enqueueTenantDelivery(jedis, TENANT_ID, true);
+            String other = enqueueTenantDelivery(jedis, "independent-tenant", true);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + other)).contains("\"status\":\"SUCCESS\""));
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                    .containsExactly("evt_" + other);
+            assertThat(jedis.get("delivery:" + second)).contains("\"attempts\":0");
+
+            jedis.set("webhook:secret:sub_" + first, SIGNING_SECRET);
+            // Advance only A's deadline. A's durable completion must wake B.
+            jedis.zadd("dispatch:retry", System.currentTimeMillis(), first);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + second)).contains("\"status\":\"SUCCESS\""));
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                    .containsExactly("evt_" + other, "evt_" + first, "evt_" + second);
+            assertThat(receivedWebhooks).allSatisfy(request ->
+                    assertThat(request.get("signature")).startsWith("sha256="));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.llen("dispatch:ordering:tenant:" + TENANT_ID)).isZero());
+        }
+    }
+
+    @Test
+    @Order(6)
+    void corruptDeliveryAndEventAreQuarantinedBeforeHealthyWork() throws Exception {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String badEvent = storeTenantDelivery(jedis, TENANT_ID, true);
+            String good = storeTenantDelivery(jedis, TENANT_ID, true);
+            jedis.lpush("delivery:list-delivery", "retained value");
+            jedis.set("delivery:null-delivery", "null");
+            jedis.set("event:evt_" + badEvent, "{bad");
+            jedis.lpush("dispatch:pending", "list-delivery", "null-delivery", badEvent, good);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + good)).contains("\"status\":\"SUCCESS\""));
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id")).containsExactly("evt_" + good);
+            var eventWrapper = objectMapper.readTree(jedis.lindex("dispatch:failed", 0));
+            assertThat(eventWrapper.path("delivery_id").asText()).isEqualTo(badEvent);
+            assertThat(eventWrapper.path("event_id").asText()).isEqualTo("evt_" + badEvent);
+            assertThat(eventWrapper.path("reason").asText()).isEqualTo("corrupt_event");
+            assertThat(jedis.get("event:evt_" + badEvent)).isEqualTo("{bad");
+            var deliveryWrapper = objectMapper.readTree(jedis.lindex("dispatch:failed", 1));
+            assertThat(deliveryWrapper.path("reason").asText()).isEqualTo("corrupt_record");
+            assertThat(deliveryWrapper.path("payload").asText()).isEqualTo("null");
+            var wrongTypeWrapper = objectMapper.readTree(jedis.lindex("dispatch:failed", 2));
+            assertThat(wrongTypeWrapper.path("delivery_id").asText()).isEqualTo("list-delivery");
+            assertThat(jedis.lindex("delivery:list-delivery", 0)).isEqualTo("retained value");
+        }
+    }
+
+    @Test
+    @Order(7)
+    void dueRetrySendsWhileANewerFirstDispatchWaitsForItsSecret() throws Exception {
+        try (Jedis jedis = jedisPool.getResource()) {
+            // Restore a delivery that already received 503 before its next attempt comes due.
+            String retry = storeTenantDelivery(jedis, TENANT_ID, true);
+            String key = "delivery:" + retry;
+            var row = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(jedis.get(key));
+            row.put("status", "RETRYING").put("attempts", 1).put("response_status", 503);
+            jedis.set(key, row.toString());
+
+            String head = enqueueTenantDelivery(jedis, TENANT_ID, false);
+            String follower = enqueueTenantDelivery(jedis, TENANT_ID, true);
+            String fifo = "dispatch:ordering:tenant:" + TENANT_ID;
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.lrange(fifo, 0, -1)).containsExactly(head, follower));
+
+            String[] drainKeys = {"dispatch:pending", "dispatch:processing", "dispatch:retry",
+                    "dispatch:recovery:staged", "dispatch:ordering:members"};
+            assertThat(jedis.exists(drainKeys)).isPositive();
+            jedis.zadd("dispatch:retry", System.currentTimeMillis(), retry);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get(key)).contains("\"status\":\"SUCCESS\""));
+            assertThat(jedis.lrange(fifo, 0, -1)).containsExactly(head, follower);
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                    .containsExactly("evt_" + retry);
+
+            jedis.set("webhook:secret:sub_" + head, SIGNING_SECRET);
+            jedis.zadd("dispatch:retry", System.currentTimeMillis(), head);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.exists(drainKeys)).isZero());
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                    .containsExactly("evt_" + retry, "evt_" + head, "evt_" + follower);
+        }
+    }
+
+    @Test
+    @Order(8)
+    void lostReplyAfterReceiverReadsPostReleasesTenantDuringBackoff() throws Exception {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String first = storeTenantDelivery(jedis, TENANT_ID, true);
+            String second = storeTenantDelivery(jedis, TENANT_ID, true);
+            String subKey = "webhook:sub_" + first;
+            var sub = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(jedis.get(subKey));
+            sub.put("url", sub.get("url").asText() + "/drop-reply");
+            sub.putObject("retry_policy").put("initial_delay_ms", 60_000).put("max_delay_ms", 60_000);
+            jedis.set(subKey, sub.toString());
+            jedis.lpush("dispatch:pending", first, second);
 
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
-                    .untilAsserted(() -> {
-                        assertThat(jedis.lrange("dispatch:processing", 0, -1)).contains(deliveryId);
-                        assertThat(jedis.hget("dispatch:processing:claim_owner", deliveryId))
-                                .isNotBlank();
-                        io.micrometer.core.instrument.Counter missingSecret = meterRegistry
-                                .find(CyclesMetrics.DELIVERY_FAILED)
-                                .tags("event_type", "tenant.created",
-                                        "reason", "missing_signing_secret")
-                                .counter();
-                        assertThat(missingSecret).isNotNull();
-                        assertThat(missingSecret.count()).isGreaterThan(0.0);
-                    });
-            assertThat(receivedWebhooks).isEmpty();
-            assertThat(jedis.get("delivery:" + deliveryId))
-                    .contains("\"status\":\"PENDING\"")
-                    .contains("\"attempts\":0");
-
-            jedis.lrem("dispatch:processing", 0, deliveryId);
-            jedis.zrem("dispatch:processing:claimed_at", deliveryId);
-            jedis.hdel("dispatch:processing:claim_owner", deliveryId);
-            jedis.srem("webhooks:" + TENANT_ID, unsignedSubId);
-            jedis.del("webhook:" + unsignedSubId, "event:" + eventId, "delivery:" + deliveryId);
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + second)).contains("\"status\":\"SUCCESS\""));
+            assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                    .containsExactly("evt_" + first, "evt_" + second);
+            var failed = objectMapper.readTree(jedis.get("delivery:" + first));
+            assertThat(failed.get("status").asText()).isEqualTo("RETRYING");
+            assertThat(failed.hasNonNull("response_status")).isFalse();
+            assertThat(jedis.zscore("dispatch:retry", first)).isGreaterThan(System.currentTimeMillis());
+            assertThat(jedis.hexists("dispatch:ordering:members", first)).isFalse();
         }
+    }
+
+    @Test
+    @Order(9)
+    void malformedFollowersAndInvalidIdsLeaveHealthyDeliveriesRunnable() throws Exception {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String head = enqueueTenantDelivery(jedis, "schema-test", false);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.zscore("dispatch:retry", head)).isNotNull());
+            String trailing = storeTenantDelivery(jedis, "schema-test", true);
+            String missingTime = storeTenantDelivery(jedis, "schema-test", false);
+            String healthy = storeTenantDelivery(jedis, "another-tenant", true);
+            String row = jedis.get("delivery:" + trailing);
+            jedis.set("delivery:" + trailing, row + " {}");
+            var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(jedis.get("delivery:" + missingTime));
+            legacy.remove("attempted_at");
+            jedis.set("delivery:" + missingTime, legacy.toString());
+            jedis.lpush("dispatch:pending", trailing, missingTime, "", healthy);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                    .untilAsserted(() -> assertThat(jedis.get("delivery:" + healthy)).contains("\"status\":\"SUCCESS\""));
+            assertThat(jedis.lrange("dispatch:ordering:tenant:schema-test", 0, -1)).containsExactly(head);
+            assertThat(jedis.lindex("dispatch:failed", 2)).contains(trailing, "corrupt_record");
+            assertThat(jedis.lindex("dispatch:failed", 1)).contains(missingTime, "corrupt_record");
+            assertThat(jedis.lindex("dispatch:failed", 0)).contains("invalid_delivery_id");
+            assertThat(meterRegistry.get(CyclesMetrics.DELIVERY_DEAD_LETTERED)
+                    .tag("reason", "invalid_delivery_id").counter().count()).isEqualTo(1);
+        }
+    }
+
+    private String enqueueTenantDelivery(Jedis jedis, String tenant, boolean secretAvailable) throws Exception {
+        String delivery = storeTenantDelivery(jedis, tenant, secretAvailable);
+        jedis.lpush("dispatch:pending", delivery);
+        return delivery;
+    }
+
+    private String storeTenantDelivery(Jedis jedis, String tenant, boolean secretAvailable) throws Exception {
+        String delivery = "del_" + UUID.randomUUID();
+        String subscription = "sub_" + delivery;
+        String event = "evt_" + delivery;
+        jedis.set("webhook:" + subscription, objectMapper.writeValueAsString(Map.of(
+                "subscription_id", subscription, "tenant_id", tenant, "status", "ACTIVE",
+                "event_types", List.of("tenant.created"), "url", "http://localhost:" + webhookPort + "/webhook")));
+        if (secretAvailable) jedis.set("webhook:secret:" + subscription, SIGNING_SECRET);
+        String now = Instant.now().toString();
+        jedis.set("event:" + event, objectMapper.writeValueAsString(Map.of(
+                "event_id", event, "event_type", "tenant.created", "category", "tenant",
+                "timestamp", now, "tenant_id", tenant, "source", "test")));
+        jedis.set("delivery:" + delivery, objectMapper.writeValueAsString(Map.of(
+                "delivery_id", delivery, "event_id", event, "subscription_id", subscription,
+                "event_type", "tenant.created", "attempted_at", now, "attempts", 0, "status", "PENDING")));
+        return delivery;
     }
 
     @Test

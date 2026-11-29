@@ -50,6 +50,7 @@ class DeliveryRepositoryTest {
                 .subscriptionId("sub-1")
                 .eventId("evt-1")
                 .status(DeliveryStatus.PENDING)
+                .attemptedAt(Instant.now())
                 .attempts(0)
                 .build();
         String json = objectMapper.writeValueAsString(delivery);
@@ -61,6 +62,41 @@ class DeliveryRepositoryTest {
         assertThat(result.getDeliveryId()).isEqualTo("del-1");
         assertThat(result.getSubscriptionId()).isEqualTo("sub-1");
         assertThat(result.getStatus()).isEqualTo(DeliveryStatus.PENDING);
+    }
+
+    @Test
+    void emptyAndMissingWireIdentifiersAreCorrupt() throws Exception {
+        for (String field : java.util.List.of("delivery_id", "event_id", "subscription_id")) {
+            for (String value : java.util.Arrays.asList(null, " ")) {
+                var row = objectMapper.createObjectNode();
+                row.put("delivery_id", "del").put("event_id", "evt").put("subscription_id", "sub")
+                        .put("status", "PENDING").put("attempted_at", Instant.EPOCH.toString());
+                row.put(field, value);
+                when(jedis.get("delivery:del")).thenReturn(row.toString());
+                assertThatThrownBy(() -> repository.findById("del"))
+                        .isInstanceOf(CorruptDeliveryRecordException.class).hasMessageContaining("identity");
+            }
+        }
+    }
+
+    @Test
+    void numericStatusCannotBeInterpretedAsAnEnumOrdinal() {
+        when(jedis.get("delivery:del")).thenReturn("""
+                {"delivery_id":"del","event_id":"evt","subscription_id":"sub",
+                 "status":0,"attempted_at":"2026-01-01T00:00:00Z"}
+                """);
+        assertThatThrownBy(() -> repository.findById("del"))
+                .isInstanceOf(CorruptDeliveryRecordException.class).hasMessageContaining("JSON");
+    }
+
+    @Test
+    void wrongRedisTypeIsQuarantinedAndOtherRedisErrorsRemainRetryable() {
+        var wrongType = new redis.clients.jedis.exceptions.JedisDataException("WRONGTYPE key holds a list");
+        var unavailable = new redis.clients.jedis.exceptions.JedisDataException("LOADING dataset");
+        when(jedis.get("delivery:bad")).thenThrow(wrongType, unavailable);
+        assertThatThrownBy(() -> repository.findById("bad"))
+                .isInstanceOf(DeliveryRepository.CorruptDeliveryRecordException.class);
+        assertThatThrownBy(() -> repository.findById("bad")).isSameAs(unavailable);
     }
 
     @Test
@@ -82,6 +118,28 @@ class DeliveryRepositoryTest {
                             assertThat(exception).hasMessage("stored delivery JSON is invalid");
                             assertThat(exception.deliveryId()).isEqualTo("del-bad");
                         });
+    }
+
+    @Test
+    void corruptTimestampsAndTrailingJsonAreQuarantinedAtReadTime() throws Exception {
+        var row = Delivery.builder().deliveryId("bad").subscriptionId("sub").eventId("evt")
+                .status(DeliveryStatus.PENDING).build();
+        String missingTime = objectMapper.writeValueAsString(row);
+        row.setAttemptedAt(Instant.EPOCH);
+        String trailing = objectMapper.writeValueAsString(row) + " {}";
+        row.setNextRetryAt(Instant.MAX);
+        when(jedis.get("delivery:bad")).thenReturn(missingTime, trailing, objectMapper.writeValueAsString(row));
+        for (String diagnostic : java.util.List.of("attempted_at", "JSON", "next_retry_at")) {
+            assertThatThrownBy(() -> repository.findById("bad"))
+                    .isInstanceOf(CorruptDeliveryRecordException.class).hasMessageContaining(diagnostic);
+        }
+    }
+
+    @Test
+    void jsonNullIsACorruptDelivery() {
+        when(jedis.get("delivery:null-record")).thenReturn("null");
+        assertThatThrownBy(() -> repository.findById("null-record"))
+                .isInstanceOf(CorruptDeliveryRecordException.class);
     }
 
     @Test
@@ -142,6 +200,7 @@ class DeliveryRepositoryTest {
     @Test
     void updateOwned_serializationError() {
         ObjectMapper brokenMapper = mock(ObjectMapper.class);
+        when(brokenMapper.readerFor(Delivery.class)).thenReturn(objectMapper.readerFor(Delivery.class));
         DeliveryRepository brokenRepo = new DeliveryRepository(jedisPool, brokenMapper);
         Delivery delivery = Delivery.builder().deliveryId("del-1")
                 .status(DeliveryStatus.FAILED).build();
@@ -195,14 +254,26 @@ class DeliveryRepositoryTest {
         assertThat(repository.updateOwnedAndScheduleRetry(delivery, claim, 1234L)).isTrue();
 
         verify(jedis).eval(anyString(), eq(java.util.List.of("delivery:del-1",
-                        "dispatch:processing:claim_owner", "dispatch:retry")),
+                        "dispatch:processing:claim_owner", "dispatch:retry", "dispatch:ordering:members", "dispatch:pending")),
                 eq(java.util.List.of(objectMapper.writeValueAsString(delivery),
-                        "del-1", "token", "1234")));
+                        "del-1", "token", "1234", "unsent")));
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(delivery, claim, -1))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(
                 Delivery.builder().deliveryId("del-1").status(DeliveryStatus.FAILED).build(),
                 claim, 1L)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void retryWithAnExistingHttpResponseReleasesItsTenant() throws Exception {
+        var claim = new ClaimedDelivery("del", "owner");
+        var row = Delivery.builder().deliveryId("del").status(DeliveryStatus.RETRYING).responseStatus(503).build();
+        when(jedis.eval(anyString(), anyList(),
+                eq(java.util.List.of(objectMapper.writeValueAsString(row), "del", "owner", "1234", "sent"))))
+                .thenReturn(1L);
+        assertThat(repository.updateOwnedAndScheduleRetry(row, claim, 1234)).isTrue();
+        assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(null, claim, 1234))
+                .isInstanceOf(NullPointerException.class);
     }
 
     @Test
@@ -219,6 +290,7 @@ class DeliveryRepositoryTest {
                 .hasNoCause();
 
         ObjectMapper brokenMapper = mock(ObjectMapper.class);
+        when(brokenMapper.readerFor(Delivery.class)).thenReturn(objectMapper.readerFor(Delivery.class));
         DeliveryRepository brokenRepo = new DeliveryRepository(jedisPool, brokenMapper);
         when(brokenMapper.writeValueAsString(delivery)).thenThrow(
                 new com.fasterxml.jackson.core.JsonProcessingException("fail") { });

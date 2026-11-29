@@ -204,18 +204,29 @@ class WebhookUrlGuardTest {
     }
 
     @Test
-    void allowPrivateNetworksWithNoAdminRangesPreservesUnresolvableHostBehavior() {
+    void unresolvableHostDefersEvenWhenPrivateNetworksAreAllowed() {
         guard = new WebhookUrlGuard(configRepository, true);
         when(configRepository.get()).thenReturn(permissive());
 
-        assertThat(guard.check("https://definitely-not-a-real-host.invalid/hook")).isNull();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> guard.check("https://definitely-not-a-real-host.invalid/hook"))
+                .isInstanceOf(WebhookUrlGuard.HostResolutionException.class);
+    }
+
+    @Test
+    void disallowedUrlIsPermanentlyRejectedEvenWhenDnsIsUnavailable() {
+        when(configRepository.get()).thenReturn(WebhookSecurityConfig.builder()
+                .allowedUrlPatterns(List.of("https://permitted.example/*")).build());
+        assertThat(guard.check("https://unresolvable.invalid/hook"))
+                .isEqualTo("URL does not match any allowed pattern");
     }
 
     @Test
     void unresolvableHost_blockedWhenRangesConfigured() {
         when(configRepository.get()).thenReturn(permissive());
-        String v = guard.check("https://definitely-not-a-real-host.invalid/hook");
-        assertThat(v).startsWith("Cannot resolve hostname:");
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> guard.check("https://definitely-not-a-real-host.invalid/hook"))
+                .isInstanceOf(WebhookUrlGuard.HostResolutionException.class);
     }
 
     @Test

@@ -15,6 +15,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.info.BuildProperties;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -23,6 +25,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
 public class WebhookTransport implements Transport {
@@ -70,6 +73,7 @@ public class WebhookTransport implements Transport {
 
     @Override
     public TransportResult deliver(Event event, Subscription subscription, String signingSecret, Delivery delivery) {
+        var bodyStarted = new AtomicBoolean();
         long start = System.currentTimeMillis();
         URI targetUri = null;
         String traceId = null;
@@ -84,6 +88,13 @@ public class WebhookTransport implements Transport {
             String traceFlags = (delivery != null
                     && Boolean.TRUE.equals(delivery.getTraceparentInboundValid()))
                     ? delivery.getTraceFlags() : null;
+            var body = HttpRequest.BodyPublishers.ofString(payload);
+            // The JDK subscribes when it starts sending the body on the connection.
+            // Keep the original Content-Length and track attempts that lose their reply.
+            var trackedBody = HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
+                bodyStarted.set(true);
+                body.subscribe(subscriber);
+            }, body.contentLength());
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(targetUri)
                     .header("Content-Type", "application/json")
@@ -93,7 +104,7 @@ public class WebhookTransport implements Transport {
                     .header("X-Cycles-Trace-Id", traceId)
                     .header("traceparent", traceContext.buildTraceparent(traceId, traceFlags))
                     .timeout(Duration.ofSeconds(timeoutSeconds))
-                    .POST(HttpRequest.BodyPublishers.ofString(payload));
+                    .POST(trackedBody);
 
             if (event.getRequestId() != null && !event.getRequestId().isBlank()) {
                 reqBuilder.header("X-Request-Id", event.getRequestId());
@@ -105,13 +116,21 @@ public class WebhookTransport implements Transport {
                 addCustomHeaders(reqBuilder, subscription.getHeaders(), subscription);
             }
 
-            HttpResponse<Void> response = httpClient.send(reqBuilder.build(),
-                    HttpResponse.BodyHandlers.discarding());
+            // Webhook acknowledgement is the final HTTP status. Closing an unread
+            // response stream cancels any remaining body without waiting for EOF.
+            HttpResponse<InputStream> response = httpClient.send(
+                    reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+            try {
+                response.body().close();
+            } catch (IOException closingBody) {
+                LOG.debug("Failed to close webhook response body after HTTP {}", response.statusCode());
+            }
             int elapsed = (int) (System.currentTimeMillis() - start);
             boolean success = response.statusCode() >= 200 && response.statusCode() < 300;
             return TransportResult.builder()
                     .success(success)
                     .statusCode(response.statusCode())
+                    .requestBodyStarted(bodyStarted.get())
                     .latencyMs(elapsed)
                     .errorMessage(success ? null : "HTTP " + response.statusCode())
                     .build();
@@ -119,6 +138,7 @@ public class WebhookTransport implements Transport {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
+            String error = e instanceof java.net.http.HttpTimeoutException ? "Webhook response timed out" : e.getMessage();
             int elapsed = (int) (System.currentTimeMillis() - start);
             LOG.warn("Webhook delivery transport failed: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} target_host={} latency_ms={} trace_id={} exception_class={} error={}",
                     safe(delivery != null ? delivery.getDeliveryId() : null),
@@ -130,12 +150,13 @@ public class WebhookTransport implements Transport {
                     elapsed,
                     safe(traceId),
                     e.getClass().getName(),
-                    safe(e.getMessage()));
+                    safe(error));
             return TransportResult.builder()
                     .success(false)
                     .statusCode(0)
+                    .requestBodyStarted(bodyStarted.get())
                     .latencyMs(elapsed)
-                    .errorMessage(e.getMessage())
+                    .errorMessage(error)
                     .build();
         }
     }
@@ -149,7 +170,12 @@ public class WebhookTransport implements Transport {
                         safe(name));
                 return;
             }
-            reqBuilder.header(name, value);
+            try {
+                reqBuilder.header(name, value);
+            } catch (IllegalArgumentException | NullPointerException invalidHeader) {
+                // The JDK exception message can include a credential verbatim.
+                throw new IllegalArgumentException("Invalid custom webhook header: " + safe(name));
+            }
         });
     }
 

@@ -46,6 +46,12 @@ class EvidenceQueueConsumerTest {
     }
 
     @Test
+    void batchPollUsesNonblockingMoveWhenTheQueueIsEmpty() {
+        assertThat(consumer().claimReady()).isNull();
+        verify(jedis).lmove("evidence:pending", "evidence:processing", ListDirection.RIGHT, ListDirection.LEFT);
+    }
+
+    @Test
     void claimReturnsNullOnTimeout() {
         when(jedis.blmove("evidence:pending", "evidence:processing",
                 ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn(null);

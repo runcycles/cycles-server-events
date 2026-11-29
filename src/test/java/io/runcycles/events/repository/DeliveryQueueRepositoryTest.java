@@ -1,5 +1,7 @@
 package io.runcycles.events.repository;
 
+import io.runcycles.events.model.Delivery;
+import io.runcycles.events.model.DeliveryStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -14,6 +16,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
@@ -36,10 +39,9 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void claimPending_movesDeliveryToProcessingAndReturnsDeliveryId() {
-        when(jedis.blmove("dispatch:pending", "dispatch:processing",
-                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1");
-        when(jedis.eval(anyString(), eq(List.of("dispatch:processing",
-                "dispatch:processing:claimed_at", "dispatch:processing:claim_owner")), anyList()))
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
+                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1".getBytes(UTF_8));
+        when(jedis.eval(any(byte[].class), anyList(), anyList()))
                 .thenReturn(1L);
 
         ClaimedDelivery result = repository.claimPending(5);
@@ -50,14 +52,12 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void orderingLockUsesOwnedLeaseAndCompareDeleteRelease() {
-        when(jedis.set(eq("dispatch:ordering:lock"), eq("owner-1"),
-                any(redis.clients.jedis.params.SetParams.class))).thenReturn("OK");
+        when(jedis.eval(anyString(), eq(List.of("dispatch:ordering:lock", "dispatch:processing", "dispatch:recovery:staged")),
+                eq(List.of("owner-1", "60000")))).thenReturn(1L);
 
         assertThat(repository.tryAcquireOrderingLock("owner-1", 60_000)).isTrue();
         repository.releaseOrderingLock("owner-1");
 
-        verify(jedis).set(eq("dispatch:ordering:lock"), eq("owner-1"),
-                any(redis.clients.jedis.params.SetParams.class));
         verify(jedis).eval(anyString(), eq(List.of("dispatch:ordering:lock")), eq(List.of("owner-1")));
     }
 
@@ -74,7 +74,7 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void claimPending_timeout_returnsNull() {
-        when(jedis.blmove("dispatch:pending", "dispatch:processing",
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
                 ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn(null);
 
         ClaimedDelivery result = repository.claimPending(5);
@@ -91,8 +91,8 @@ class DeliveryQueueRepositoryTest {
 
         verify(jedis).eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at",
-                        "dispatch:processing:claim_owner")),
-                eq(List.of("del-1", "claim-1")));
+                        "dispatch:processing:claim_owner", "dispatch:ordering:members", "dispatch:pending")),
+                eq(List.of("del-1", "claim-1", "RELEASE")));
     }
 
     @Test
@@ -113,20 +113,76 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void claimReturnsNullWhenRecoveryWinsBeforeOwnershipIsRecorded() {
-        when(jedis.blmove("dispatch:pending", "dispatch:processing",
-                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1");
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(0L);
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
+                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1".getBytes(UTF_8));
+        when(jedis.eval(any(byte[].class), anyList(), anyList())).thenReturn(0L);
 
         assertThat(repository.claimPending(5)).isNull();
     }
 
     @Test
     void claimReturnsNullWhenLateClaimantWouldOverwriteSuccessorOwner() {
-        when(jedis.blmove("dispatch:pending", "dispatch:processing",
-                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1");
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-1L);
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
+                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn("del-1".getBytes(UTF_8));
+        when(jedis.eval(any(byte[].class), anyList(), anyList())).thenReturn(-1L);
 
         assertThat(repository.claimPending(5)).isNull();
+    }
+
+    @Test
+    void blankQueueIdIsFlaggedForQuarantine() {
+        String blank = "\u2003";
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
+                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn(blank.getBytes(UTF_8));
+
+        assertThat(repository.claimPending(5)).isNull();
+        verify(jedis).eval(any(byte[].class), anyList(), argThat((List<byte[]> args) ->
+                Arrays.equals(args.get(0), blank.getBytes(UTF_8)) && new String(args.get(3), UTF_8).equals("blank")));
+    }
+
+    @Test
+    void onlyTheTenantHeadProceedsIncludingForLegacyEventsWithoutTenantId() {
+        ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, 0L);
+
+        Delivery delivery = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        assertThat(repository.waitForTenantPredecessor(claim, "tenant-1", delivery)).isFalse();
+        assertThat(repository.waitForTenantPredecessor(claim, null, delivery)).isTrue();
+        verify(jedis).eval(anyString(), eq(List.of("dispatch:processing:claim_owner",
+                "dispatch:ordering:members", "dispatch:ordering:tenant:", "dispatch:pending")),
+                eq(List.of("del-1", "claim-1", "initial")));
+    }
+
+    @Test
+    void admissionDistinguishesConfirmedRetriesFromUnconfirmedAttempts() {
+        var claim = new ClaimedDelivery("del", "owner");
+        var delivery = Delivery.builder().status(DeliveryStatus.RETRYING).build();
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
+        for (Integer response : Arrays.asList(null, 0, 503)) {
+            delivery.setResponseStatus(response);
+            assertThat(repository.waitForTenantPredecessor(claim, "tenant", delivery)).isFalse();
+        }
+        verify(jedis, times(2)).eval(anyString(), anyList(), eq(List.of("del", "owner", "retry")));
+        verify(jedis).eval(anyString(), anyList(), eq(List.of("del", "owner", "confirmed")));
+    }
+
+    @Test
+    void nonUtf8IdIsQuarantinedWithOriginalBytes() {
+        byte[] raw = {(byte) 0xff};
+        when(jedis.blmove("dispatch:pending".getBytes(UTF_8), "dispatch:processing".getBytes(UTF_8),
+                ListDirection.RIGHT, ListDirection.LEFT, 5.0)).thenReturn(raw);
+        when(jedis.eval(any(byte[].class), anyList(), anyList())).thenReturn(2L);
+        assertThat(repository.claimNext(5)).isEqualTo(DeliveryQueueRepository.NoClaim.QUARANTINED);
+        verify(jedis).eval(any(byte[].class), anyList(), argThat((List<byte[]> args) ->
+                Arrays.equals(args.get(0), raw) && new String(args.get(5), UTF_8).equals("/w==")));
+    }
+
+    @Test
+    void deferralReportsWhetherTheClaimMovedToRetry() {
+        ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, 0L);
+        assertThat(repository.deferOwned(claim)).isTrue();
+        assertThat(repository.deferOwned(claim)).isFalse();
     }
 
     @Test
@@ -140,8 +196,16 @@ class DeliveryQueueRepositoryTest {
         verify(jedis, times(2)).eval(anyString(),
                 eq(List.of("dispatch:failed", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:processing:claim_owner",
-                        "delivery:del-1")),
-                eq(List.of("del-1", "claim-1", "1234", "10000")));
+                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry")),
+                eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record")));
+    }
+
+    @Test
+    void corruptEventQuarantineIncludesTheEventId() {
+        var claim = new ClaimedDelivery("del", "owner");
+        when(jedis.eval(anyString(), anyList(),
+                eq(List.of("del", "owner", "500", "10000", "corrupt_event", "evt")))).thenReturn(1L);
+        assertThat(repository.deadLetterCorruptOwned(claim, 500, "evt")).isTrue();
     }
 
     @Test
@@ -160,7 +224,7 @@ class DeliveryQueueRepositoryTest {
     void recoverStaleProcessing_marksUntrackedEntriesWithoutRequeueing() {
         when(jedis.eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at", "dispatch:pending",
-                        "dispatch:processing:claim_owner")),
+                        "dispatch:processing:claim_owner", "dispatch:recovery:staged", "dispatch:retry")),
                 eq(List.of("1000", "10000", "-110000")))).thenReturn(0L);
 
         long recovered = repository.recoverStaleProcessing(10_000L, 120_000L);
@@ -172,7 +236,7 @@ class DeliveryQueueRepositoryTest {
     void recoverStaleProcessing_requeuesOnlyIdleEntries() {
         when(jedis.eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at", "dispatch:pending",
-                        "dispatch:processing:claim_owner")),
+                        "dispatch:processing:claim_owner", "dispatch:recovery:staged", "dispatch:retry")),
                 eq(List.of("1000", "10000", "5000")))).thenReturn(1L);
 
         long recovered = repository.recoverStaleProcessing(10_000L, 5_000L);
@@ -184,7 +248,7 @@ class DeliveryQueueRepositoryTest {
     void recoverStaleProcessingClampsNegativeIdleAndHandlesUnexpectedLuaResult() {
         when(jedis.eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at", "dispatch:pending",
-                        "dispatch:processing:claim_owner")),
+                        "dispatch:processing:claim_owner", "dispatch:recovery:staged", "dispatch:retry")),
                 eq(List.of("1000", "10000", "10000")))).thenReturn("unexpected");
 
         assertThat(repository.recoverStaleProcessing(10_000L, -1L)).isZero();
@@ -210,20 +274,20 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void popRetryReady_withReadyItems() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")),
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")),
                 eq(List.of("1700000000000", "100"))))
                 .thenReturn(Arrays.asList("del-1", "del-2"));
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
 
         assertThat(result).containsExactly("del-1", "del-2");
-        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")),
+        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")),
                 eq(List.of("1700000000000", "100")));
     }
 
     @Test
     void popRetryReady_decodesBinaryLuaResults() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
                 .thenReturn(Arrays.asList("del-1".getBytes(java.nio.charset.StandardCharsets.UTF_8), "del-2"));
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
@@ -233,13 +297,13 @@ class DeliveryQueueRepositoryTest {
 
     @Test
     void popRetryReady_noReadyItems() {
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
                 .thenReturn(Collections.emptyList());
 
         List<String> result = repository.popRetryReady(1700000000000L, 100);
 
         assertThat(result).isEmpty();
-        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")), anyList());
+        verify(jedis).eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList());
     }
 
     @Test
@@ -247,7 +311,7 @@ class DeliveryQueueRepositoryTest {
         assertThat(repository.popRetryReady(1L, 0)).isEmpty();
         verify(jedis, never()).eval(anyString(), anyList(), anyList());
 
-        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending")), anyList()))
+        when(jedis.eval(anyString(), eq(List.of("dispatch:retry", "dispatch:pending", "dispatch:processing:claim_owner")), anyList()))
                 .thenReturn("unexpected");
         assertThat(repository.popRetryReady(1L, 1)).isEmpty();
     }

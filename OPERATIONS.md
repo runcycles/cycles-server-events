@@ -70,7 +70,7 @@ The `tenant` tag listed here is emitted only when
 | `cycles_webhook_delivery_failed_total` | `tenant`, `event_type`, `reason` | Delivery failed. `reason=http_4xx`/`http_5xx`/`transport_error` (HTTP or connection layer), or `event_not_found`/`subscription_not_found`/`subscription_inactive` (upstream resolution layer). |
 | `cycles_webhook_delivery_retried_total` | `tenant`, `event_type` | Delivery requeued onto `dispatch:retry` for exponential-backoff retry. Increments once per scheduled retry; the actual retry attempt will increment `cycles_webhook_delivery_attempts_total` again when it fires. |
 | `cycles_webhook_delivery_stale_total` | `tenant` | Delivery's `attempted_at` exceeded `MAX_DELIVERY_AGE_MS` (default 24h) and was auto-failed without a delivery attempt. Indicates the service was offline for longer than the stale threshold. `tenant` is `UNKNOWN` here because the subscription isn't loaded on the stale path. |
-| `cycles_webhook_delivery_dead_lettered_total` | `reason` | A deterministically corrupt delivery record moved to the bounded `dispatch:failed` quarantine. `reason=corrupt_record`; any increase requires inspection and repair. |
+| `cycles_webhook_delivery_dead_lettered_total` | `reason` | A delivery moved to `dispatch:failed` because its stored delivery record (`corrupt_record`) or source event (`corrupt_event`) requires repair, or because the queue ID is invalid (`invalid_delivery_id`). |
 | `cycles_webhook_subscription_auto_disabled_total` | `tenant`, `reason` | Subscription flipped to `DISABLED` after consecutive failures. `reason=consecutive_failures`. |
 | `cycles_webhook_delivery_latency_seconds` | `tenant`, `event_type`, `outcome` | End-to-end outbound HTTP latency. `outcome=success`/`failure`. Only recorded when a transport round-trip actually occurred (upstream failures like `event_not_found` have no meaningful latency and are skipped). |
 | `cycles_webhook_dispatcher_event_published_total` | `event_type` | Durable dispatcher meta-event task published and acknowledged. Event types are bounded to `webhook.disabled` and `system.webhook_delivery_failed`. |
@@ -284,12 +284,12 @@ DLQ instead of warning every five seconds forever.
     description: "Inspect LRANGE dispatcher:event-outbox:failed 0 10 and correct the malformed or persistently unpublishable task before replay."
 
 - alert: CyclesWebhookDeliveryDeadLettered
-  expr: increase(cycles_webhook_delivery_dead_lettered_total{reason="corrupt_record"}[15m]) > 0
+  expr: increase(cycles_webhook_delivery_dead_lettered_total{reason=~"corrupt_record|corrupt_event|invalid_delivery_id"}[15m]) > 0
   for: 1m
   labels: {severity: page}
   annotations:
     summary: "corrupt webhook delivery moved to quarantine"
-    description: "Inspect LRANGE dispatch:failed 0 10 and the retained delivery:{id}; repair the foreign/corrupt writer before replay."
+    description: "Inspect LRANGE dispatch:failed 0 10. Use the reason and IDs in the wrapper to locate and repair the producer or stored record."
 ```
 
 ### Redis connectivity (infers from missing traffic)
@@ -438,6 +438,24 @@ Contributions of a packaged dashboard JSON are welcome.
      with admin's audit log.
 3. Check the application logs for `Unhandled exception:` stack traces.
 
+### Upgrading dispatch workers
+
+For the first cutover to tenant-ordered dispatch, stop legacy workers before starting upgraded replicas. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
+
+Before starting the new workers, verify that their Redis ACL permits access to `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+
+### Rolling back tenant-ordered dispatch
+
+1. Pause every producer that enqueues webhook deliveries. Leave the upgraded dispatch workers, retry scheduler and stale-claim recovery running. Repair missing secrets or configuration errors that are holding tenant queues.
+2. Run the following read-only check against the dispatch Redis database. Its single result includes queued, in-flight, deferred, staged and parked work.
+
+   ```sh
+   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members
+   ```
+
+3. Wait for `0`, then stop all upgraded workers and repeat the check while producers are still paused. If the result is positive, resume upgraded workers and continue draining. An older worker cannot wake a parked delivery.
+4. Once the stopped fleet also reports `0`, start the older workers and resume producers.
+
 ### Symptom: Redis unavailable
 
 The dispatcher claims work with `BLMOVE dispatch:pending -> dispatch:processing`.
@@ -497,18 +515,17 @@ attempts have stopped.
    remove that baseline. `WEBHOOK_URL_GUARD_ALLOW_PRIVATE_NETWORKS=true` is a
    local/development-only escape hatch, emits a prominent warning, and still
    honors configured ranges plus the unspecified-address check.
-3. No delivery replay is normally needed: affected records remain in
-   `dispatch:processing` and return to pending after the recovery idle window.
+3. Affected deliveries move to `dispatch:retry` for the recovery idle window.
+   If Redis was unavailable during that handoff, check `dispatch:processing` for
+   claims awaiting recovery. The worker resumes delivery automatically. Once the event tenant is known, inspect the head with `LINDEX dispatch:ordering:tenant:{tenantId} 0`. A deferred head holds subsequent deliveries for that tenant until its first HTTP attempt begins sending the body, receives a response, or reaches a terminal state. A transient read failure before tenant identification can leave a first attempt in processing until stale recovery.
 
 ### Symptom: corrupt delivery in the quarantine
 
-`cycles_webhook_delivery_dead_lettered_total{reason="corrupt_record"}` increased.
+`cycles_webhook_delivery_dead_lettered_total{reason=~"corrupt_record|corrupt_event|invalid_delivery_id"}` increased.
 
-1. Inspect `LRANGE dispatch:failed 0 10`. Each wrapper contains
-   `delivery_id`, `quarantined_at_ms`, `reason`, and the raw stored `payload`.
-2. Read the retained `GET delivery:{delivery_id}` and identify the foreign or
-   incompatible writer. Valid statuses are `PENDING`, `RETRYING`, `SUCCESS`,
-   and `FAILED`; normal delivery JSON must deserialize to the current model.
+1. Inspect `LRANGE dispatch:failed 0 10`. Each wrapper carries a reason and quarantine timestamp.
+   For `invalid_delivery_id`, blank IDs appear in `delivery_id` and invalid UTF-8 bytes appear in `delivery_id_base64`. Correct the producer before enqueuing a valid ID.
+2. For `corrupt_record`, inspect the retained `delivery:{delivery_id}`. For `corrupt_event`, inspect `event:{event_id}`. The wrapper includes the delivery payload when Redis holds it as a string. Each stored record must contain one complete JSON document. A delivery requires a valid `attempted_at` timestamp. Valid delivery statuses are `PENDING`, `RETRYING`, `SUCCESS`, and `FAILED`.
 3. Repair the source value first. To replay, `LPUSH dispatch:pending
    {delivery_id}` and remove the matching quarantine wrapper only after the
    delivery reaches a terminal state. Never replay the raw wrapper itself.

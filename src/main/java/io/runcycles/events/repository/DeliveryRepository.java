@@ -3,7 +3,9 @@ package io.runcycles.events.repository;
 import static io.runcycles.events.logging.LogSanitizer.safe;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import io.runcycles.events.model.Delivery;
 import io.runcycles.events.model.DeliveryStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
@@ -12,50 +14,50 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisDataException;
 
 @Repository
 public class DeliveryRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(DeliveryRepository.class);
-    private static final String UPDATE_OWNED_LUA = """
+    private static final String WRITE_OWNED_DELIVERY_LUA = """
             if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return -1 end
             local current = redis.call('GET', KEYS[1])
             if not current then return -2 end
-            local decoded = cjson.decode(current)
+            local ok, decoded = pcall(cjson.decode, current)
+            if not ok or type(decoded) ~= 'table' then return -4 end
             local status = decoded['status']
             if status == 'SUCCESS' or status == 'FAILED' then return -3 end
             if status ~= 'PENDING' and status ~= 'RETRYING' then return -4 end
             redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
-            return 1
             """;
 
-    private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA = """
-            if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return -1 end
-            local current = redis.call('GET', KEYS[1])
-            if not current then return -2 end
-            local decoded = cjson.decode(current)
-            local status = decoded['status']
-            if status == 'SUCCESS' or status == 'FAILED' then return -3 end
-            if status ~= 'PENDING' and status ~= 'RETRYING' then return -4 end
-            redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+    private static final String UPDATE_OWNED_LUA = WRITE_OWNED_DELIVERY_LUA + "return 1";
+
+    private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
+            DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + WRITE_OWNED_DELIVERY_LUA + """
             redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+            if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
             return 1
             """;
 
     private final JedisPool jedisPool;
     private final ObjectMapper objectMapper;
+    private final ObjectReader deliveryReader;
 
     public DeliveryRepository(JedisPool jedisPool, ObjectMapper objectMapper) {
         this.jedisPool = jedisPool;
         this.objectMapper = objectMapper;
+        this.deliveryReader = objectMapper.readerFor(Delivery.class)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS);
     }
 
     public Delivery findById(String deliveryId) {
         try (Jedis jedis = jedisPool.getResource()) {
             String data = jedis.get("delivery:" + deliveryId);
             if (data == null) return null;
-            Delivery delivery = objectMapper.readValue(data, Delivery.class);
-            if (delivery.getDeliveryId() == null || delivery.getDeliveryId().isBlank()
+            Delivery delivery = deliveryReader.readValue(data);
+            if (delivery == null || delivery.getDeliveryId() == null || delivery.getDeliveryId().isBlank()
                     || !deliveryId.equals(delivery.getDeliveryId())
                     || delivery.getEventId() == null || delivery.getEventId().isBlank()
                     || delivery.getSubscriptionId() == null || delivery.getSubscriptionId().isBlank()
@@ -63,7 +65,23 @@ public class DeliveryRepository {
                 throw new CorruptDeliveryRecordException(deliveryId,
                         "stored delivery identity or status is invalid", null);
             }
+            if (delivery.getAttemptedAt() == null) {
+                throw new CorruptDeliveryRecordException(deliveryId, "stored delivery is missing attempted_at", null);
+            }
+            if (delivery.getNextRetryAt() != null) {
+                // The retry queue uses signed epoch milliseconds as scores.
+                try {
+                    delivery.getNextRetryAt().toEpochMilli();
+                } catch (ArithmeticException invalidTime) {
+                    throw new CorruptDeliveryRecordException(deliveryId, "next_retry_at is outside the supported range", invalidTime);
+                }
+            }
             return delivery;
+        } catch (JedisDataException redisError) {
+            if (redisError.getMessage().startsWith("WRONGTYPE")) {
+                throw new CorruptDeliveryRecordException(deliveryId, "stored delivery has invalid Redis type", redisError);
+            }
+            throw redisError;
         } catch (CorruptDeliveryRecordException corruptRecord) {
             throw corruptRecord;
         } catch (JsonProcessingException corruptRecord) {
@@ -120,6 +138,12 @@ public class DeliveryRepository {
     /** Atomically persist RETRYING and place the same owned delivery in the retry ZSET. */
     public boolean updateOwnedAndScheduleRetry(Delivery delivery, ClaimedDelivery claim,
                                                long nextRetryAtMillis) {
+        return updateOwnedAndScheduleRetry(delivery, claim, nextRetryAtMillis,
+                delivery != null && delivery.getResponseStatus() != null && delivery.getResponseStatus() > 0);
+    }
+
+    public boolean updateOwnedAndScheduleRetry(Delivery delivery, ClaimedDelivery claim,
+                                               long nextRetryAtMillis, boolean requestDispatched) {
         requireOwnedInputs(delivery, claim);
         if (delivery.getStatus() != DeliveryStatus.RETRYING) {
             throw new IllegalArgumentException("owned retry update requires RETRYING status");
@@ -132,9 +156,10 @@ public class DeliveryRepository {
             Object updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA,
                     java.util.List.of("delivery:" + delivery.getDeliveryId(),
                             DeliveryQueueRepository.PROCESSING_CLAIM_OWNER_KEY,
-                            DeliveryQueueRepository.RETRY_KEY),
+                            DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
+                            DeliveryQueueRepository.PENDING_KEY),
                     java.util.List.of(json, claim.deliveryId(), claim.claimToken(),
-                            Long.toString(nextRetryAtMillis)));
+                            Long.toString(nextRetryAtMillis), requestDispatched ? "sent" : "unsent"));
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);

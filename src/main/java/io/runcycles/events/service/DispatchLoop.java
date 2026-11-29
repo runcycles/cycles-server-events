@@ -6,7 +6,10 @@ import io.runcycles.events.metrics.CyclesMetrics;
 import io.runcycles.events.repository.DeliveryQueueRepository;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
 import io.runcycles.events.repository.DeliveryRepository.CorruptDeliveryRecordException;
+import io.runcycles.events.repository.DeliveryQueueRepository.NoClaim;
+import io.runcycles.events.repository.DeliveryQueueRepository.TenantPosition;
 import io.runcycles.events.service.DeliveryHandler.RecoverableDeliveryException;
+import io.runcycles.events.repository.EventRepository.CorruptEventRecordException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -87,28 +90,11 @@ public class DispatchLoop {
             }
             nextOrderingAttemptNanos = 0;
             try {
-                ClaimedDelivery claim = queueRepository.claimPending(timeoutSeconds);
-                if (claim != null) {
-                    try {
-                        deliveryHandler.handle(claim);
-                        if (!queueRepository.ack(claim)) {
-                            LOG.warn("Webhook delivery ack rejected because ownership changed or the processing entry disappeared: delivery_id={} claim_token={}",
-                                    safe(claim.deliveryId()), safe(claim.claimToken()));
-                        }
-                    } catch (RecoverableDeliveryException recoverable) {
-                        LOG.debug("Webhook delivery retained for age-gated recovery: delivery_id={} reason={}",
-                                safe(claim.deliveryId()), safe(recoverable.reason()));
-                    } catch (CorruptDeliveryRecordException corruptRecord) {
-                        if (queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis())) {
-                            metrics.recordDeliveryDeadLettered("corrupt_record");
-                            LOG.error("Corrupt webhook delivery quarantined: delivery_id={} failed_queue={} reason={}",
-                                    safe(corruptRecord.deliveryId()), DeliveryQueueRepository.FAILED_KEY,
-                                    safe(corruptRecord.getMessage()));
-                        } else {
-                            LOG.warn("Corrupt webhook delivery quarantine skipped because the claim was superseded or its processing entry disappeared: delivery_id={} claim_token={}",
-                                    safe(claim.deliveryId()), safe(claim.claimToken()));
-                        }
-                    }
+                var outcome = queueRepository.claimNext(timeoutSeconds);
+                if (outcome == NoClaim.QUARANTINED) {
+                    metrics.recordDeliveryDeadLettered("invalid_delivery_id");
+                } else if (outcome instanceof ClaimedDelivery claim) {
+                    processClaim(claim);
                 }
             } finally {
                 queueRepository.releaseOrderingLock(orderingOwner);
@@ -121,6 +107,37 @@ public class DispatchLoop {
             deferOrderingAttempt();
             LOG.error("Dispatch loop failed before ack: queue=dispatch:pending processing_queue=dispatch:processing timeout_seconds={} ordering_lease_ms={}",
                     timeoutSeconds, orderingLeaseMs, e);
+        }
+    }
+
+    private void processClaim(ClaimedDelivery claim) {
+        TenantPosition position;
+        try {
+            position = deliveryHandler.handle(claim);
+        } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
+            String eventId = corrupt instanceof CorruptEventRecordException event ? event.eventId() : null;
+            if (queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId)) {
+                metrics.recordDeliveryDeadLettered(eventId == null ? "corrupt_record" : "corrupt_event");
+                LOG.error("Corrupt webhook delivery quarantined: delivery_id={} failed_queue={} reason={}",
+                        safe(claim.deliveryId()), DeliveryQueueRepository.FAILED_KEY, safe(corrupt.getMessage()));
+            } else {
+                LOG.warn("Webhook delivery quarantine skipped after claim loss: delivery_id={} claim_token={}",
+                        safe(claim.deliveryId()), safe(claim.claimToken()));
+            }
+            return;
+        } catch (RecoverableDeliveryException unavailable) {
+            if (queueRepository.deferOwned(claim)) {
+                LOG.debug("Webhook delivery deferred: delivery_id={} reason={}",
+                        safe(claim.deliveryId()), safe(unavailable.reason()));
+            }
+            return;
+        } catch (RuntimeException failed) {
+            queueRepository.deferOwned(claim);
+            throw failed;
+        }
+        if (!queueRepository.ack(claim, position)) {
+            LOG.warn("Webhook delivery ack rejected because ownership changed or the processing entry disappeared: delivery_id={} claim_token={}",
+                    safe(claim.deliveryId()), safe(claim.claimToken()));
         }
     }
 

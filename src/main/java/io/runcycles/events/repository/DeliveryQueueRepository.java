@@ -1,13 +1,17 @@
 package io.runcycles.events.repository;
 
+import io.runcycles.events.model.Delivery;
+import io.runcycles.events.model.DeliveryStatus;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.args.ListDirection;
-import redis.clients.jedis.params.SetParams;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
@@ -21,6 +25,9 @@ public class DeliveryQueueRepository {
     static final String RETRY_KEY = "dispatch:retry";
     public static final String FAILED_KEY = "dispatch:failed";
     static final String ORDERING_LOCK_KEY = "dispatch:ordering:lock";
+    static final String RECOVERED_KEY = "dispatch:recovery:staged";
+    static final String TENANT_MEMBERS_KEY = "dispatch:ordering:members";
+    private static final String TENANT_QUEUE_PREFIX = "dispatch:ordering:tenant:";
     private static final int RECOVERY_SCAN_LIMIT = 1_000;
 
     private static final String REQUEUE_RETRY_BATCH_LUA = """
@@ -28,7 +35,9 @@ public class DeliveryQueueRepository {
                                      'LIMIT', 0, ARGV[2])
             local moved = {}
             for _, id in ipairs(ready) do
-              if redis.call('ZREM', KEYS[1], id) > 0 then
+              -- An owned retry can still be awaiting ack or recovery. Only one
+              -- of the scheduler and recovery should return it to pending.
+              if redis.call('HEXISTS', KEYS[3], id) == 0 and redis.call('ZREM', KEYS[1], id) > 0 then
                 redis.call('LPUSH', KEYS[2], id)
                 table.insert(moved, id)
               end
@@ -36,34 +45,70 @@ public class DeliveryQueueRepository {
             return moved
             """;
 
-    private static final String RECORD_PROCESSING_CLAIM_LUA = """
-            if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+    private static final byte[] PENDING_BYTES = utf8(PENDING_KEY);
+    private static final byte[] PROCESSING_BYTES = utf8(PROCESSING_KEY);
+    private static final List<byte[]> CLAIM_KEYS = List.of(PROCESSING_BYTES, utf8(PROCESSING_CLAIMED_AT_KEY),
+            utf8(PROCESSING_CLAIM_OWNER_KEY), utf8(FAILED_KEY));
+
+    private static final byte[] RECORD_PROCESSING_CLAIM_LUA = utf8("""
+            if redis.call('LINDEX', KEYS[1], -1) ~= ARGV[1] then return 0 end
             local owner = redis.call('HGET', KEYS[3], ARGV[1])
             if owner and owner ~= '__orphan__' then return -1 end
+            if ARGV[4] ~= 'valid' then
+              local entry = {reason='invalid_delivery_id', quarantined_at_ms=tonumber(ARGV[2])}
+              if ARGV[4] == 'binary' then entry.delivery_id_base64 = ARGV[6]
+              else entry.delivery_id = ARGV[1] end
+              redis.call('LPUSH', KEYS[4], cjson.encode(entry))
+              redis.call('LTRIM', KEYS[4], 0, tonumber(ARGV[5]) - 1)
+              redis.call('RPOP', KEYS[1])
+              redis.call('ZREM', KEYS[2], ARGV[1])
+              redis.call('HDEL', KEYS[3], ARGV[1])
+              return 2
+            end
             redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
             redis.call('HSET', KEYS[3], ARGV[1], ARGV[3])
             return 1
+            """);
+
+    // Members store their queue key so terminal, missing, and quarantined records
+    // can all advance the tenant head without loading the source event again.
+    static final String ADVANCE_TENANT_HEAD_LUA = """
+            local function advance_head(members, pending, id)
+              local queue = redis.call('HGET', members, id)
+              if queue and redis.call('LINDEX', queue, 0) == id then
+                redis.call('LPOP', queue)
+                redis.call('HDEL', members, id)
+                local successor = redis.call('LINDEX', queue, 0)
+                if successor then redis.call('LPUSH', pending, successor) end
+              elseif queue then
+                redis.call('LREM', queue, 1, id)
+                redis.call('HDEL', members, id)
+              end
+            end
             """;
 
-    private static final String ACK_PROCESSING_LUA = """
+    private static final String ACK_PROCESSING_LUA = ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
             local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
             redis.call('ZREM', KEYS[2], ARGV[1])
             redis.call('HDEL', KEYS[3], ARGV[1])
+            if removed > 0 and ARGV[3] == 'RELEASE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
             return removed
             """;
 
-    private static final String DEAD_LETTER_CORRUPT_OWNED_LUA = """
+    private static final String DEAD_LETTER_CORRUPT_OWNED_LUA = ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[4], ARGV[1]) ~= ARGV[2] then return 0 end
-            if redis.call('LREM', KEYS[2], 1, ARGV[1]) == 0 then
+            if not redis.call('LPOS', KEYS[2], ARGV[1]) then
               redis.call('ZREM', KEYS[3], ARGV[1])
               redis.call('HDEL', KEYS[4], ARGV[1])
               return 0
             end
-            local payload = redis.call('GET', KEYS[5])
+            local payload = ''
+            if redis.call('TYPE', KEYS[5]).ok == 'string' then payload = redis.call('GET', KEYS[5]) end
             local dead_letter = cjson.encode({
               delivery_id=ARGV[1],
-              reason='corrupt_record',
+              reason=ARGV[5],
+              event_id=ARGV[6],
               quarantined_at_ms=tonumber(ARGV[3]),
               payload=payload or ''
             })
@@ -71,6 +116,9 @@ public class DeliveryQueueRepository {
             redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[4]) - 1)
             redis.call('ZREM', KEYS[3], ARGV[1])
             redis.call('HDEL', KEYS[4], ARGV[1])
+            redis.call('LREM', KEYS[2], 1, ARGV[1])
+            redis.call('ZREM', KEYS[8], ARGV[1])
+            advance_head(KEYS[6], KEYS[7], ARGV[1])
             return 1
             """;
 
@@ -87,42 +135,51 @@ public class DeliveryQueueRepository {
             "return 0\n";
 
     private static final String RECOVER_STALE_BATCH_LUA = """
-            local scan_count = math.min(tonumber(ARGV[1]), redis.call('LLEN', KEYS[1]))
-            local now = tonumber(ARGV[2])
-            local cutoff = tonumber(ARGV[3])
-            local moved = 0
-            for i = 1, scan_count do
+            -- Old workers rotated processing during their scans. Stage stale IDs
+            -- by recorded claim time before restoring any of them to pending.
+            local limit = tonumber(ARGV[1])
+            local count = math.min(limit, redis.call('LLEN', KEYS[1]))
+            for i = 1, count do
               local id = redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')
-              if not id then break end
               local claimed_at = redis.call('ZSCORE', KEYS[2], id)
               local owner = redis.call('HGET', KEYS[4], id)
-              if not claimed_at or not owner then
-                redis.call('ZADD', KEYS[2], now, id)
+              if not owner or not claimed_at then
+                redis.call('ZADD', KEYS[2], ARGV[2], id)
                 if not owner then redis.call('HSET', KEYS[4], id, '__orphan__') end
-              elseif tonumber(claimed_at) <= cutoff then
-                if redis.call('LREM', KEYS[1], 1, id) > 0 then
-                  redis.call('ZREM', KEYS[2], id)
-                  redis.call('HDEL', KEYS[4], id)
-                  redis.call('LPUSH', KEYS[3], id)
-                  moved = moved + 1
-                end
+              elseif tonumber(claimed_at) <= tonumber(ARGV[3]) then
+                redis.call('ZADD', KEYS[5], claimed_at, id)
+                -- The recovered delivery restores a future deadline from its row.
+                redis.call('ZREM', KEYS[6], id)
+                redis.call('LPOP', KEYS[1])
+                redis.call('ZREM', KEYS[2], id)
+                redis.call('HDEL', KEYS[4], id)
               end
             end
-            return moved
+            if redis.call('LLEN', KEYS[1]) > 0 then return 0 end
+            local ready = redis.call('ZPOPMAX', KEYS[5], limit)
+            for i = 1, #ready, 2 do redis.call('RPUSH', KEYS[3], ready[i]) end
+            return #ready / 2
             """;
 
     private final JedisPool jedisPool;
     private final int failedMaxLen;
+    private final long recoveryIdleMs;
 
     @Autowired
     public DeliveryQueueRepository(
             JedisPool jedisPool,
-            @Value("${dispatch.failed.max-len:10000}") int failedMaxLen) {
+            @Value("${dispatch.failed.max-len:10000}") int failedMaxLen,
+            @Value("${dispatch.processing.recovery-idle-ms:180000}") long recoveryIdleMs) {
         if (failedMaxLen <= 0) {
             throw new IllegalArgumentException("delivery failed queue bound must be positive");
         }
         this.jedisPool = jedisPool;
         this.failedMaxLen = failedMaxLen;
+        this.recoveryIdleMs = recoveryIdleMs;
+    }
+
+    public DeliveryQueueRepository(JedisPool jedisPool, int failedMaxLen) {
+        this(jedisPool, failedMaxLen, 180_000L);
     }
 
     DeliveryQueueRepository(JedisPool jedisPool) {
@@ -144,9 +201,13 @@ public class DeliveryQueueRepository {
             throw new IllegalArgumentException("ordering lock lease must be positive");
         }
         try (Jedis jedis = jedisPool.getResource()) {
-            String result = jedis.set(ORDERING_LOCK_KEY, owner,
-                    SetParams.setParams().nx().px(leaseMillis));
-            return "OK".equals(result);
+            Object result = jedis.eval("""
+                    if redis.call('LLEN', KEYS[2]) > 0 or redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
+                    if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 1 end
+                    return 0
+                    """, List.of(ORDERING_LOCK_KEY, PROCESSING_KEY, RECOVERED_KEY),
+                    List.of(owner, Long.toString(leaseMillis)));
+            return Long.valueOf(1L).equals(result);
         }
     }
 
@@ -166,20 +227,35 @@ public class DeliveryQueueRepository {
      * elsewhere and this invocation owns no work.
      */
     public ClaimedDelivery claimPending(int timeoutSeconds) {
+        return claimNext(timeoutSeconds) instanceof ClaimedDelivery delivery ? delivery : null;
+    }
+
+    public ClaimOutcome claimNext(int timeoutSeconds) {
         String claimToken = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
-            String deliveryId = jedis.blmove(PENDING_KEY, PROCESSING_KEY,
+            byte[] rawId = jedis.blmove(PENDING_BYTES, PROCESSING_BYTES,
                     ListDirection.RIGHT, ListDirection.LEFT, timeoutSeconds);
-            if (deliveryId == null) {
-                return null;
+            if (rawId == null) {
+                return NoClaim.EMPTY;
             }
-            Object recorded = jedis.eval(RECORD_PROCESSING_CLAIM_LUA,
-                    List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY),
-                    List.of(deliveryId, Long.toString(System.currentTimeMillis()), claimToken));
-            return Long.valueOf(1L).equals(recorded)
-                    ? new ClaimedDelivery(deliveryId, claimToken)
-                    : null;
+            String deliveryId = new String(rawId, StandardCharsets.UTF_8);
+            String kind = deliveryId.isBlank() ? "blank" : "valid";
+            byte[] diagnostic = new byte[0];
+            if (!Arrays.equals(rawId, utf8(deliveryId))) {
+                kind = "binary";
+                diagnostic = Base64.getEncoder().encode(rawId);
+            }
+            Object recorded = jedis.eval(RECORD_PROCESSING_CLAIM_LUA, CLAIM_KEYS,
+                    List.of(rawId, utf8(Long.toString(System.currentTimeMillis())), utf8(claimToken),
+                            utf8(kind), utf8(Integer.toString(failedMaxLen)), diagnostic));
+            if (Long.valueOf(2L).equals(recorded)) return NoClaim.QUARANTINED;
+            if (Long.valueOf(1L).equals(recorded)) return new ClaimedDelivery(deliveryId, claimToken);
+            return NoClaim.EMPTY;
         }
+    }
+
+    private static byte[] utf8(String value) {
+        return value.getBytes(StandardCharsets.UTF_8);
     }
 
     /**
@@ -187,11 +263,76 @@ public class DeliveryQueueRepository {
      * stale recovery cannot remove a successor's processing marker.
      */
     public boolean ack(ClaimedDelivery claim) {
+        return ack(claim, TenantPosition.RELEASE);
+    }
+
+    public boolean ack(ClaimedDelivery claim, TenantPosition position) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(ACK_PROCESSING_LUA,
-                    List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY),
-                    List.of(claim.deliveryId(), claim.claimToken()));
+                    List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY,
+                            TENANT_MEMBERS_KEY, PENDING_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken(), position.name()));
+            return Long.valueOf(1L).equals(result);
+        }
+    }
+
+    /** Join the tenant FIFO once, including after crash recovery. Followers are
+     * acknowledged off processing and are woken by their predecessor's ack. */
+    public boolean waitForTenantPredecessor(ClaimedDelivery claim, String tenantId, Delivery delivery) {
+        String queue = TENANT_QUEUE_PREFIX + (tenantId == null ? "" : tenantId);
+        String phase = "initial";
+        if (delivery.getStatus() == DeliveryStatus.RETRYING) {
+            Integer response = delivery.getResponseStatus();
+            phase = response != null && response > 0 ? "confirmed" : "retry";
+        }
+        try (Jedis jedis = jedisPool.getResource()) {
+            Object admitted = jedis.eval(ADVANCE_TENANT_HEAD_LUA + """
+                    if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+                    local queue = redis.call('HGET', KEYS[2], ARGV[1])
+                    if ARGV[3] == 'confirmed' then
+                      if queue then advance_head(KEYS[2], KEYS[4], ARGV[1]) end
+                      return 1
+                    end
+                    -- A pre-send retry retains membership across ack. An already
+                    -- dispatched retry has left the FIFO and never needs to rejoin.
+                    if not queue and ARGV[3] == 'retry' then return 1 end
+                    if not queue then
+                      queue = KEYS[3]
+                      redis.call('RPUSH', queue, ARGV[1])
+                      redis.call('HSET', KEYS[2], ARGV[1], queue)
+                    end
+                    if redis.call('LINDEX', queue, 0) == ARGV[1] then return 1 end
+                    return 0
+                    """, List.of(PROCESSING_CLAIM_OWNER_KEY, TENANT_MEMBERS_KEY, queue, PENDING_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken(), phase));
+            return !Long.valueOf(1L).equals(admitted);
+        }
+    }
+
+    /** A completed handler invocation can defer work without holding up unrelated claims.
+     * If the handler already committed a retry schedule, preserve its original due time. */
+    public boolean deferOwned(ClaimedDelivery claim) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            Object result = jedis.eval("""
+                    if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
+                    -- An error before tenant identification must retain its processing
+                    -- position: no tenant FIFO yet protects it against overtaking.
+                    if redis.call('HEXISTS', KEYS[5], ARGV[1]) == 0 then
+                      local raw = redis.call('GET', KEYS[6])
+                      if not raw then return 0 end
+                      local ok, delivery = pcall(cjson.decode, raw)
+                      if not ok or type(delivery) ~= 'table' or delivery.status ~= 'RETRYING' then return 0 end
+                    end
+                    redis.call('ZADD', KEYS[4], 'NX', ARGV[3], ARGV[1])
+                    redis.call('LREM', KEYS[1], 1, ARGV[1])
+                    redis.call('ZREM', KEYS[2], ARGV[1])
+                    redis.call('HDEL', KEYS[3], ARGV[1])
+                    return 1
+                    """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY, RETRY_KEY,
+                            TENANT_MEMBERS_KEY, "delivery:" + claim.deliveryId()),
+                    List.of(claim.deliveryId(), claim.claimToken(),
+                            Long.toString(System.currentTimeMillis() + recoveryIdleMs)));
             return Long.valueOf(1L).equals(result);
         }
     }
@@ -202,6 +343,10 @@ public class DeliveryQueueRepository {
      * for operator inspection and repair.
      */
     public boolean deadLetterCorruptOwned(ClaimedDelivery claim, long nowMillis) {
+        return deadLetterCorruptOwned(claim, nowMillis, null);
+    }
+
+    public boolean deadLetterCorruptOwned(ClaimedDelivery claim, long nowMillis, String corruptEventId) {
         requireClaim(claim);
         if (nowMillis < 0) {
             throw new IllegalArgumentException("quarantine time must be non-negative");
@@ -209,9 +354,12 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(DEAD_LETTER_CORRUPT_OWNED_LUA,
                     List.of(FAILED_KEY, PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY,
-                            PROCESSING_CLAIM_OWNER_KEY, "delivery:" + claim.deliveryId()),
-                    List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis),
-                            Integer.toString(failedMaxLen)));
+                            PROCESSING_CLAIM_OWNER_KEY, "delivery:" + claim.deliveryId(), TENANT_MEMBERS_KEY, PENDING_KEY, RETRY_KEY),
+                    corruptEventId == null
+                            ? List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis),
+                                    Integer.toString(failedMaxLen), "corrupt_record")
+                            : List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis),
+                                    Integer.toString(failedMaxLen), "corrupt_event", corruptEventId));
             return Long.valueOf(1L).equals(result);
         }
     }
@@ -230,7 +378,7 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(RECOVER_STALE_BATCH_LUA,
                     List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PENDING_KEY,
-                            PROCESSING_CLAIM_OWNER_KEY),
+                            PROCESSING_CLAIM_OWNER_KEY, RECOVERED_KEY, RETRY_KEY),
                     List.of(Integer.toString(RECOVERY_SCAN_LIMIT), Long.toString(nowMillis), Long.toString(cutoff)));
             return result instanceof Long count ? count : 0L;
         }
@@ -258,7 +406,7 @@ public class DeliveryQueueRepository {
                 return List.of();
             }
             Object result = jedis.eval(REQUEUE_RETRY_BATCH_LUA,
-                    List.of(RETRY_KEY, PENDING_KEY),
+                    List.of(RETRY_KEY, PENDING_KEY, PROCESSING_CLAIM_OWNER_KEY),
                     List.of(Long.toString(nowMillis), Integer.toString(limit)));
             if (!(result instanceof List<?> values)) {
                 return List.of();
@@ -271,7 +419,12 @@ public class DeliveryQueueRepository {
         }
     }
 
-    public record ClaimedDelivery(String deliveryId, String claimToken) {
+    public enum TenantPosition { RELEASE, RETAIN }
+
+    public sealed interface ClaimOutcome permits NoClaim, ClaimedDelivery {}
+    public enum NoClaim implements ClaimOutcome { EMPTY, QUARANTINED }
+
+    public record ClaimedDelivery(String deliveryId, String claimToken) implements ClaimOutcome {
         public ClaimedDelivery {
             if (deliveryId == null || deliveryId.isBlank()
                     || claimToken == null || claimToken.isBlank()) {

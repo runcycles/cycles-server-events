@@ -88,8 +88,8 @@ class RecoveredDeliveryBoundaryTest {
         // claims that same id from pending.
         when(queueRepository.recoverStaleProcessing(anyLong(), anyLong())).thenReturn(1L);
         ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
-        when(queueRepository.claimPending(5)).thenReturn(claim);
-        when(queueRepository.ack(claim)).thenReturn(true);
+        when(queueRepository.claimNext(5)).thenReturn(claim);
+        when(queueRepository.ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE)).thenReturn(true);
         when(deliveryRepository.updateOwned(any(Delivery.class),
                 org.mockito.ArgumentMatchers.eq(claim))).thenReturn(true);
 
@@ -99,6 +99,7 @@ class RecoveredDeliveryBoundaryTest {
                 .eventId("evt-1")
                 .eventType("api_key.revoked")
                 .status(DeliveryStatus.PENDING)
+                .attemptedAt(Instant.now())
                 .attempts(0)
                 .build();
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
@@ -130,9 +131,9 @@ class RecoveredDeliveryBoundaryTest {
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");
         verify(transport, never()).deliver(any(), any(), any(), any());
-        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong());
+        verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), org.mockito.ArgumentMatchers.anyBoolean());
         // Terminal handling still acks the recovered delivery so it leaves the queue.
-        verify(queueRepository).ack(claim);
+        verify(queueRepository).ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE);
         // Never contacts endpoint health machinery.
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
                 anyString(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any());

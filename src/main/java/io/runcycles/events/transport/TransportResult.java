@@ -15,4 +15,9 @@ public class TransportResult {
     private int statusCode;
     private int latencyMs;
     private String errorMessage;
+    private boolean requestBodyStarted;
+
+    public boolean wasDispatched() {
+        return statusCode > 0 || requestBodyStarted;
+    }
 }

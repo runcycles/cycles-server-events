@@ -162,9 +162,9 @@ metadata address `169.254.169.254`. Every admin-authored range in
 built-in baseline. Unspecified addresses are rejected semantically. The
 development-only `WEBHOOK_URL_GUARD_ALLOW_PRIVATE_NETWORKS=true` escape hatch
 disables only the baseline, logs a warning, and does not override admin ranges
-or the unspecified-address check. A malformed configured CIDR is treated as
-indeterminate rather than silently skipped: the delivery remains in-flight for
-recovery and `cycles_webhook_security_config_indeterminate_total` increments.
+or the unspecified-address check. A malformed CIDR defers the delivery and increments
+`cycles_webhook_security_config_indeterminate_total`. The guard checks the hostname allowlist before DNS. An unresolved allowed hostname
+uses the subscription’s retry policy. Every retry rechecks the resolved addresses.
 Host resolution is checked immediately before delivery, but the JDK HTTP client
 performs its own connection-time DNS lookup; deployments requiring DNS-rebinding
 resistance must enforce the same egress policy in a proxy or network firewall.
@@ -197,7 +197,7 @@ read. Missing key material now fails events-service startup unless
 3. Events service reads + decrypts secret on each delivery
    └── CryptoService.decrypt(redis.get("webhook:secret:{id}"))
    └── Backward compatible: plaintext secrets (no "enc:" prefix) returned as-is
-   └── Missing secrets are treated as transient and left for stale-claim recovery
+   └── Missing secrets defer the delivery to the retry queue
    └── Fail closed: missing or undecryptable secrets are never delivered unsigned
 
 4. PayloadSigner computes HMAC-SHA256(JSON payload, decrypted secret)
@@ -271,12 +271,15 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 | Key | Type | Written By | Read By | Description |
 |-----|------|-----------|---------|-------------|
-| `dispatch:pending` | LIST | Admin (LPUSH), Events retry scheduler (LPUSH) | Events (BLMOVE) | Delivery IDs awaiting processing |
+| `dispatch:pending` | LIST | Admin, retry scheduler and tenant handoff (LPUSH), Events recovery (RPUSH) | Events (BLMOVE) | Delivery IDs awaiting processing |
 | `dispatch:processing` | LIST | Events (BLMOVE) | Events (LREM/recovery) | In-flight delivery IDs claimed but not yet acked |
 | `dispatch:processing:claimed_at` | ZSET | Events (ZADD/ZREM) | Events recovery | Claim timestamps used to recover only stale in-flight deliveries |
 | `dispatch:processing:claim_owner` | HASH | Events claim Lua | Events ack/recovery Lua | Per-delivery claim generation; a stale worker cannot ack a successor's claim |
+| `dispatch:recovery:staged` | ZSET | Events recovery | Events recovery and ordering lock | Stale IDs awaiting ordered restoration by recorded claim time |
+| `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
+| `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
 | `dispatch:retry` | ZSET | Events (ZADD) | Events (ZRANGEBYSCORE) | Retry queue (score = timestamp) |
-| `dispatch:failed` | LIST | Events quarantine Lua | Operators | Bounded wrappers for corrupt delivery records; source `delivery:{id}` remains available for repair |
+| `dispatch:failed` | LIST | Events quarantine Lua | Operators | Bounded diagnostics for invalid queue IDs and corrupt delivery or event records. Corrupt source records remain available for repair |
 | `evidence:processing` | LIST | Events evidence claim Lua | Events evidence ack/recovery Lua | Unique evidence claim IDs; raw payloads are not used as processing identities |
 | `evidence:processing:claimed_at` | ZSET | Events evidence claim Lua | Events evidence recovery Lua | Evidence claim timestamps keyed by unique claim ID |
 | `evidence:processing:claim_owner` | HASH | Events evidence claim Lua | Events evidence ack/DLQ/recovery Lua | Evidence claim generations used to fence stale workers |
@@ -293,7 +296,11 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-Multiple events service instances can safely share `dispatch:pending`. One global Redis lease deliberately serializes the complete claim/send section across the fleet, preventing simultaneous sends while preserving FIFO order for initial claims. This caps webhook throughput at one in-flight HTTP request (about two deliveries/minute when every endpoint consumes the 30-second timeout); extra replicas provide failover, not throughput. Delayed retries can still complete after later events, as expected for at-least-once delivery with backoff. Each claim receives a unique owner token, and every delivery state write, retry enqueue, and ack verifies that token atomically, so a worker waking after stale recovery cannot alter or erase its successor's work. Recovery is age-gated and periodic: only entries older than `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` are moved back to pending, and startup validates that threshold is above both the ordering lease and the worst-case claim/send duration.
+One Redis lease serializes claims and sends across replicas. At the default 30-second HTTP timeout, throughput is about two deliveries per minute if every receiver takes the full timeout to return headers. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+
+Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
+
+Every state write, retry enqueue and acknowledgement checks the processing owner token. If a worker loses a claim before identifying its tenant, new dispatch waits for stale recovery. Recovery stages outstanding IDs by claim time and restores them ahead of newer pending work. Startup validates that `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` exceeds both the ordering lease and the worst-case claim/send duration. See the upgrade procedure in [Operations](OPERATIONS.md#upgrading-dispatch-workers).
 
 Final retry exhaustion uses one Redis transaction to persist the failed delivery, increment/disable the subscription, and stage both required dispatcher meta-events. A background publisher uses deterministic event IDs and per-task leases, so a crash or Redis error can replay safely without losing or multiplying the logical event. Meta-events are persisted for observation but are not recursively fanned out as webhook deliveries.
 

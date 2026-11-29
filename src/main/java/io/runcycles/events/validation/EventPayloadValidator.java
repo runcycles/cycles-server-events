@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -48,7 +49,7 @@ import java.util.regex.Pattern;
  *       wire and is delivered verbatim; this rule is observability-only).</li>
  *   <li><b>category_mismatch</b>: event_type resolves to an EventType whose
  *       declared category differs from the event's category field.</li>
- *   <li><b>budget_data_shape</b>: BUDGET-category event missing ledger_id in
+ *   <li><b>budget_data_shape</b>: budget lifecycle event supplying a non-string ledger_id in
  *       data, or supplying an operation value outside the spec enum set
  *       (CREDIT, DEBIT, RESET, RESET_SPENT, REPAY_DEBT, STATUS_CHANGE,
  *       CREATE, UPDATE).</li>
@@ -73,7 +74,12 @@ public class EventPayloadValidator {
     static final String RULE_RESET_SPENT_SHAPE = "reset_spent_shape";
     static final String RULE_TRACE_ID_SHAPE = "trace_id_shape";
 
-    /** Per spec EventDataBudgetLifecycle.operation enum (yaml line 1981). */
+    /** Event types whose data follows EventDataBudgetLifecycle. */
+    private static final Set<EventType> BUDGET_LIFECYCLE = EnumSet.of(
+            EventType.BUDGET_CREATED, EventType.BUDGET_FUNDED, EventType.BUDGET_DEBITED,
+            EventType.BUDGET_RESET, EventType.BUDGET_RESET_SPENT, EventType.BUDGET_DEBT_REPAID,
+            EventType.BUDGET_FROZEN, EventType.BUDGET_UNFROZEN, EventType.BUDGET_CLOSED,
+            EventType.BUDGET_UPDATED);
     private static final Set<String> VALID_BUDGET_OPERATIONS = Set.of(
             "CREDIT", "DEBIT", "RESET", "RESET_SPENT", "REPAY_DEBT",
             "STATUS_CHANGE", "CREATE", "UPDATE");
@@ -143,15 +149,15 @@ public class EventPayloadValidator {
         }
 
         // Rule 4 + 5: BUDGET-category data shape
-        if (resolved != null && resolved.getCategory() == EventCategory.BUDGET) {
+        if (resolved != null && BUDGET_LIFECYCLE.contains(resolved)) {
             Map<String, Object> data = event.getData();
             if (data != null) {
-                if (!(data.get("ledger_id") instanceof String s) || s.isBlank()) {
+                if (data.containsKey("ledger_id") && !(data.get("ledger_id") instanceof String)) {
                     warn(event, eventIdForLog, eventType, RULE_BUDGET_DATA_SHAPE,
-                            "budget event data missing ledger_id");
+                            "budget lifecycle ledger_id must be a string");
                 }
                 Object op = data.get("operation");
-                if (op != null && !(op instanceof String opStr
+                if (data.containsKey("operation") && !(op instanceof String opStr
                         && VALID_BUDGET_OPERATIONS.contains(opStr))) {
                     warn(event, eventIdForLog, eventType, RULE_BUDGET_DATA_SHAPE,
                             "budget event operation '" + op + "' not in spec enum set");

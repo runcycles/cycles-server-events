@@ -83,6 +83,22 @@ class EvidenceWorkerTest {
     }
 
     @Test
+    void drainsQueuedRecordsWithoutWaitingBetweenThemAndYieldsAfterABatch() {
+        var sink = new CapturingSink();
+        var consumer = mock(EvidenceQueueConsumer.class);
+        var claim = claimed(sourceRecord("reserve", "ALLOW"));
+        when(consumer.claim(1)).thenReturn(claim);
+        when(consumer.claimReady()).thenReturn(claim);
+        when(consumer.ack(claim)).thenReturn(true);
+
+        worker(consumer, sink).processNext();
+
+        assertThat(sink.count).isEqualTo(32);
+        verify(consumer).claim(1);
+        verify(consumer, org.mockito.Mockito.times(31)).claimReady();
+    }
+
+    @Test
     void doesNothingOnEmptyQueue() {
         CapturingSink sink = new CapturingSink();
         EvidenceQueueConsumer consumer = mock(EvidenceQueueConsumer.class);
