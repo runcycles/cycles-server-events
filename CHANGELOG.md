@@ -20,6 +20,13 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.28] — 2026-11-30
+
+- Workers send webhooks for independent tenants concurrently. `DISPATCH_SEND_CONCURRENCY` defaults to four sends per replica. Workers preserve first-attempt order within a tenant and serialize sends to a shared subscription across replicas.
+- Before sending to a tenant-owned subscription, workers check that the event belongs to that tenant. A delivery whose subscription changes during an HTTP request re-enters the queue for its new target.
+- Deferred deliveries retain their place across worker upgrades. Stale-claim recovery and queue repair preserve the order of waiting deliveries. Ready polling uses Redis's script cache to reduce idle network traffic.
+- **Upgrade from 0.1.25.27 or earlier.** Stop all older workers before starting this version. If exact first-send order across the cutover matters, pause producers and drain the old queues first. Check the worker's Redis ACL for the new queue keys and commands, including `EVALSHA` and `EVAL`. Follow the [upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers).
+
 ## [0.1.25.27] — 2026-11-28
 
 - Webhook workers preserve each tenant’s first-attempt order across pre-send failures and crash recovery. Once a request starts sending, a lost reply schedules a retry and lets the next delivery proceed.

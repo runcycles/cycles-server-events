@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Release preparation for 0.1.25.28
+
+The Maven revision and load-test default image now identify the same release. The release notes cover ordered admission, concurrent senders, and dispatch recovery from PRs #187, #188, and #189. The upgrade procedure lists the Redis ACL changes and the worker cutover sequence.
+
 ## Upgrade compatibility and admission recovery
 
 Inherited send-lane heads bind to their stored subscription as their tenant FIFO advances. A timed pre-HTTP deferral retains the inherited head and its subscription reservation. A retry that already leads the older tenant ordering queue resumes in its own send lane. The rollback procedure clears the ready migration counter after the stopped fleet has drained.
