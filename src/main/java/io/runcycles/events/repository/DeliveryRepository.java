@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.runcycles.events.model.Delivery;
+import io.runcycles.events.transport.webhook.TraceContext;
 import io.runcycles.events.model.DeliveryStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
 import io.runcycles.events.repository.DeliveryQueueRepository.DeliveryTargetChangedException;
@@ -43,6 +44,12 @@ public class DeliveryRepository {
             if target ~= '' and decoded.subscription_id ~= target then return -6 end
             """;
 
+    private static final String SAVE_TRACE_LUA = CHECK_OWNED_DELIVERY_LUA + """
+            if current ~= ARGV[4] then return 0 end
+            redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
+            return 1
+            """;
+
     private static final String WRITE_DELIVERY_LUA = """
             redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
             """;
@@ -50,7 +57,8 @@ public class DeliveryRepository {
     private static final String UPDATE_OWNED_LUA = CHECK_OWNED_DELIVERY_LUA + WRITE_DELIVERY_LUA + "return 1";
 
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
-            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + CHECK_OWNED_DELIVERY_LUA + """
+            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA
+            + "local ok, result = pcall(function()\n" + CHECK_OWNED_DELIVERY_LUA + """
             if ARGV[6] == 'SEND' and not redis.call('LPOS', KEYS[6], ARGV[2]) then error('Owned send is missing from the in-flight list') end
             if ARGV[7] == 'present' and redis.pcall('GET', KEYS[11]) ~= ARGV[8] then return -5 end
             if ARGV[7] == 'absent' and redis.pcall('EXISTS', KEYS[11]) ~= 0 then return -5 end
@@ -71,6 +79,11 @@ public class DeliveryRepository {
             if ARGV[7] == 'omit' then return 2 end
             if ARGV[7] == 'present' and redis.pcall('SET', KEYS[11], ARGV[9], 'KEEPTTL').err then return 2 end
             return 1
+            end)
+            -- An error inside the script may follow a write. Never expose it as a
+            -- top-level ACL refusal, which is safe for the client to retry.
+            if not ok then return redis.error_reply('ERR owned retry transition: ' .. tostring(result)) end
+            return result
             """;
 
     private final JedisPool jedisPool;
@@ -127,6 +140,26 @@ public class DeliveryRepository {
         }
     }
 
+    /** Preserve producer fields and refuse a raced snapshot before making the first HTTP request. */
+    public String bindTrace(ClaimedDelivery claim, String candidate) {
+        String key = "delivery:" + claim.deliveryId();
+        try (Jedis jedis = jedisPool.getResource()) {
+            String current = jedis.get(key);
+            if (current == null) return null;
+            ObjectNode row = objectMapper.readerFor(ObjectNode.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(current);
+            String existing = row.path("trace_id").textValue();
+            String selected = TraceContext.isValidTraceId(existing) ? existing : candidate;
+            row.put("trace_id", selected);
+            Object result = jedis.eval(SAVE_TRACE_LUA, List.of(key, claim.ownerKey()), List.of(
+                    objectMapper.writeValueAsString(row), claim.deliveryId(), claim.claimToken(), current, claim.commitTarget()));
+            if (Long.valueOf(-6L).equals(result)) throw new DeliveryTargetChangedException();
+            return Long.valueOf(1L).equals(result) ? selected : null;
+        } catch (JsonProcessingException invalid) {
+            throw new CorruptDeliveryRecordException(claim.deliveryId(), "stored delivery JSON is invalid", invalid);
+        }
+    }
+
     /**
      * Persist a non-terminal-to-terminal delivery transition only while the
      * caller still owns the processing claim. The owner check and write are one
@@ -139,6 +172,43 @@ public class DeliveryRepository {
         if (delivery.getStatus() != DeliveryStatus.FAILED) {
             throw new IllegalArgumentException("owned terminal update requires FAILED status");
         }
+        return writeOwned(delivery, claim);
+    }
+
+    public boolean checkpointTerminal(Delivery delivery, ClaimedDelivery claim, Delivery.TerminalHealth health) {
+        requireOwnedInputs(delivery, claim);
+        if (delivery.getStatus() != DeliveryStatus.SUCCESS && delivery.getStatus() != DeliveryStatus.FAILED) {
+            throw new IllegalArgumentException("terminal checkpoint requires a finished delivery");
+        }
+        Delivery checkpoint = delivery.withTerminalHealth(health);
+        boolean saved = writeOwned(checkpoint, claim);
+        if (saved && health.failed() != null) stageCheckpointFailure(checkpoint, claim, health);
+        return saved;
+    }
+
+    // The checkpoint is already durable if the outbox is unavailable. In that case normal
+    // reconciliation still owns the mandatory event. Otherwise the publisher may run immediately.
+    private void stageCheckpointFailure(Delivery checkpoint, ClaimedDelivery claim, Delivery.TerminalHealth health) {
+        var task = health.failed();
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.eval("""
+                    if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] or redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
+                    redis.call('ZCARD', KEYS[4])
+                    redis.call('SET', KEYS[3], ARGV[4], 'NX')
+                    redis.call('ZADD', KEYS[4], ARGV[5], ARGV[6])
+                    redis.call('SET', KEYS[1], ARGV[7], 'KEEPTTL')
+                    return 1
+                    """, List.of("delivery:" + claim.deliveryId(), claim.ownerKey(),
+                            EventRepository.dispatcherOutboxTaskKey(task.taskId()), EventRepository.DISPATCHER_OUTBOX_PENDING_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken(), objectMapper.writeValueAsString(checkpoint),
+                            objectMapper.writeValueAsString(task), Long.toString(task.createdAt().toEpochMilli()), task.taskId(),
+                            objectMapper.writeValueAsString(checkpoint.withTerminalHealth(health.withStagedFailure()))));
+        } catch (JedisException | JsonProcessingException unavailable) {
+            LOG.warn("Terminal failure event retained in delivery checkpoint: delivery_id={}", safe(claim.deliveryId()), unavailable);
+        }
+    }
+
+    private boolean writeOwned(Delivery delivery, ClaimedDelivery claim) {
         try (Jedis jedis = jedisPool.getResource()) {
             String json = objectMapper.writeValueAsString(delivery);
             String key = "delivery:" + delivery.getDeliveryId();
@@ -189,7 +259,7 @@ public class DeliveryRepository {
             boolean recordDispatch = requestDispatched && delivery.getSubscriptionId() != null;
             String deliveryKey = "delivery:" + delivery.getDeliveryId();
             String subscriptionKey = recordDispatch ? "webhook:" + delivery.getSubscriptionId() : deliveryKey;
-            Instant dispatchedAt = Instant.now();
+            Instant dispatchedAt = delivery.dispatchTimeOr(Instant.now());
             Object updated;
             String target = claim.commitTarget();
             int snapshotsLeft = MAX_TRIGGER_SNAPSHOTS;
@@ -212,7 +282,7 @@ public class DeliveryRepository {
                 } catch (JedisAccessControlException denied) {
                     // Redis rejects EVAL's declared keys before running the script. Retry that
                     // specific rejection once without the optional subscription key.
-                    if (!"NOPERM No permissions to access a key".equals(denied.getMessage())
+                    if (!denied.getMessage().startsWith("NOPERM ")
                             || trigger == TriggerUpdate.SKIP || trigger == TriggerUpdate.OMIT) throw denied;
                     snapshotsLeft = 0;
                     continue;

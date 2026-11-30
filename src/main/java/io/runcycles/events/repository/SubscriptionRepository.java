@@ -3,6 +3,7 @@ package io.runcycles.events.repository;
 import static io.runcycles.events.logging.LogSanitizer.safe;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -28,7 +29,7 @@ public class SubscriptionRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(SubscriptionRepository.class);
     static final int MAX_CAS_ATTEMPTS = 128;
-    private static final Duration HEALTH_CLOCK_SKEW = Duration.ofMinutes(5);
+    private static final Duration HEALTH_REPAIR_HORIZON = Duration.ofDays(365);
 
     private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
@@ -43,8 +44,10 @@ public class SubscriptionRepository {
             end
             redis.call('ZCARD', KEYS[4]) -- validate the outbox before committing a terminal state
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
-            redis.call('SET', KEYS[3], ARGV[5], 'NX')
-            redis.call('ZADD', KEYS[4], ARGV[6], ARGV[7])
+            if ARGV[15] ~= 'staged' then
+              redis.call('SET', KEYS[3], ARGV[5], 'NX')
+              redis.call('ZADD', KEYS[4], ARGV[6], ARGV[7])
+            end
             if ARGV[3] == '1' then
               redis.call('SET', KEYS[2], ARGV[8], 'KEEPTTL')
               if ARGV[9] == '1' then
@@ -159,14 +162,14 @@ public class SubscriptionRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String deliveryKey = "delivery:" + failedDelivery.getDeliveryId();
             String subscriptionKey = "webhook:" + subscriptionId;
-            String failedDeliveryJson = objectMapper.writeValueAsString(failedDelivery);
+            String failedDeliveryJson = objectMapper.writeValueAsString(failedDelivery.withTerminalHealth(null));
             String deliveryTaskJson = objectMapper.writeValueAsString(deliveryFailedEventTask);
             for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
                 String currentDelivery = jedis.get(deliveryKey);
                 if (currentDelivery == null) {
                     return new TerminalFailureUpdate(false, false, false, 0, false, null);
                 }
-                if (!isTransitionableDelivery(currentDelivery, claim)) {
+                if (!isTransitionableDelivery(currentDelivery, claim, failedDelivery)) {
                     return new TerminalFailureUpdate(false, true, false, 0, false, null);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -189,7 +192,7 @@ public class SubscriptionRepository {
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
                     disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
-                    if (dispatched) putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    if (dispatched) putLatestTimestamp(objectMapper, sub, "last_triggered_at", failedDelivery.dispatchTimeOr(occurredAt));
                     putLatestTimestamp(objectMapper, sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());
@@ -222,7 +225,9 @@ public class SubscriptionRepository {
                         Long.toString(disableEventTask.createdAt().toEpochMilli()),
                         disableEventTask.taskId(),
                         claim.deliveryId(),
-                        claim.claimToken());
+                        claim.claimToken(),
+                        failedDelivery.getTerminalHealth() != null && failedDelivery.getTerminalHealth().failureStaged()
+                                ? "staged" : "pending");
                 Object result = jedis.eval(FINALIZE_DELIVERY_FAILURE_LUA, keys, args);
                 if (Long.valueOf(-2L).equals(result)) {
                     return new TerminalFailureUpdate(false, false, subscriptionFound, 0, false, null);
@@ -267,13 +272,13 @@ public class SubscriptionRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String deliveryKey = "delivery:" + successfulDelivery.getDeliveryId();
             String subscriptionKey = "webhook:" + subscriptionId;
-            String successfulDeliveryJson = objectMapper.writeValueAsString(successfulDelivery);
+            String successfulDeliveryJson = objectMapper.writeValueAsString(successfulDelivery.withTerminalHealth(null));
             for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
                 String currentDelivery = jedis.get(deliveryKey);
                 if (currentDelivery == null) {
                     return new DeliverySuccessUpdate(false, false, false);
                 }
-                if (!isTransitionableDelivery(currentDelivery, claim)) {
+                if (!isTransitionableDelivery(currentDelivery, claim, successfulDelivery)) {
                     return new DeliverySuccessUpdate(false, true, false);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -282,7 +287,7 @@ public class SubscriptionRepository {
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
                     sub.put("consecutive_failures", 0);
-                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", successfulDelivery.dispatchTimeOr(occurredAt));
                     putLatestTimestamp(objectMapper, sub, "last_success_at", occurredAt);
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
@@ -331,20 +336,23 @@ public class SubscriptionRepository {
 
     static void putLatestTimestamp(ObjectMapper objectMapper, ObjectNode row, String field, Instant occurredAt) {
         Instant stored = readTimestamp(objectMapper, row.get(field));
-        if (stored == null || occurredAt.isAfter(stored) || stored.isAfter(Instant.now().plus(HEALTH_CLOCK_SKEW))) {
+        if (stored == null || occurredAt.isAfter(stored) || stored.isAfter(Instant.now().plus(HEALTH_REPAIR_HORIZON))) {
             row.put(field, occurredAt.toString());
+        } else if (stored.isAfter(Instant.now().plus(Duration.ofMinutes(5)))) {
+            LOG.warn("Preserving subscription {} ahead of the worker clock: stored={} observed={}", field, stored, occurredAt);
         }
     }
 
     private ObjectNode requireObject(String json) throws Exception {
-        JsonNode node = objectMapper.readTree(json);
+        JsonNode node = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(json);
         if (!(node instanceof ObjectNode object)) {
             throw new IllegalStateException("webhook subscription must be a JSON object");
         }
         return object;
     }
 
-    private boolean isTransitionableDelivery(String json, ClaimedDelivery claim) throws Exception {
+    private boolean isTransitionableDelivery(String json, ClaimedDelivery claim, Delivery result) throws Exception {
         JsonNode node = objectMapper.readTree(json);
         if (!node.isObject() || !node.path("status").isTextual()) {
             throw new IllegalStateException("webhook delivery must be an object with a valid status");
@@ -355,7 +363,11 @@ public class SubscriptionRepository {
         } catch (IllegalArgumentException invalidStatus) {
             throw new IllegalStateException("webhook delivery has an unknown status", invalidStatus);
         }
-        if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
+        if (result.getTerminalHealth() != null) {
+            if (status != result.getStatus() || !result.getTerminalHealth().subscriptionId().equals(result.getSubscriptionId())
+                    || !result.getSubscriptionId().equals(node.path("_terminal_health").path("subscriptionId").textValue())
+                    || !result.getCompletedAt().equals(readTimestamp(objectMapper, node.get("completed_at")))) return false;
+        } else if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
         String expected = claim.commitTarget();
         if (!expected.isEmpty() && !expected.equals(node.path("subscription_id").textValue())) {
             throw new DeliveryQueueRepository.DeliveryTargetChangedException();

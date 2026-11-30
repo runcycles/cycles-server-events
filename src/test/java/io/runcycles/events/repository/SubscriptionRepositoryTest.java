@@ -347,7 +347,7 @@ class SubscriptionRepositoryTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("delivery or subscription changed too frequently to finalize failure")
                 .hasNoCause();
-        verify(jedis, times(128)).eval(anyString(), anyList(), anyList());
+        verify(jedis, times(SubscriptionRepository.MAX_CAS_ATTEMPTS)).eval(anyString(), anyList(), anyList());
     }
 
     @Test
@@ -427,6 +427,42 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
+    void onlyTheMatchingTerminalCheckpointCanApplySubscriptionHealth() throws Exception {
+        var health = new Delivery.TerminalHealth("sub-1", "tenant", Instant.EPOCH, 0, null, null, false);
+        var success = successfulDelivery().withTerminalHealth(health);
+        success.setCompletedAt(Instant.EPOCH.plusSeconds(10));
+        String valid = objectMapper.writeValueAsString(success);
+        var stale = objectMapper.readTree(valid).deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) stale).put("completed_at", Instant.EPOCH.toString());
+        var differentTarget = new Delivery.TerminalHealth("other", "tenant", Instant.EPOCH, 0, null, null, false);
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}", stale.toString(),
+                objectMapper.writeValueAsString(success.withTerminalHealth(null)), valid, valid);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(2L);
+        for (int i = 0; i < 3; i++) {
+            assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isFalse();
+        }
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success),
+                success.withTerminalHealth(differentTarget), success.getCompletedAt()).applied()).isFalse();
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isTrue();
+        verify(jedis).eval(anyString(), anyList(), anyList());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void recoveredFailurePassesTheRecordedOutboxStateIntoTheTransaction(boolean staged) throws Exception {
+        var disabled = disableTask();
+        var failed = deliveryFailedTask();
+        var health = new Delivery.TerminalHealth("sub-1", "tenant", null, 10, disabled, failed, staged);
+        var delivery = failedDelivery().withTerminalHealth(health);
+        delivery.setCompletedAt(Instant.now());
+        when(jedis.get("delivery:del-1")).thenReturn(objectMapper.writeValueAsString(delivery));
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(3L);
+        assertThat(repository.finalizeDeliveryFailure("sub-1", claimFor(delivery), delivery, delivery.getCompletedAt(),
+                10, disabled, failed, false).applied()).isTrue();
+        verify(jedis).eval(anyString(), anyList(), argThat((List<String> args) -> (staged ? "staged" : "pending").equals(args.getLast())));
+    }
+
+    @Test
     void farFutureHealthTimestampsRecoverWhileRecentOutOfOrderWritesRemainMonotonic() {
         var row = objectMapper.createObjectNode();
         Instant now = Instant.now();
@@ -437,7 +473,7 @@ class SubscriptionRepositoryTest {
             assertThat(row.get(field).textValue()).isEqualTo(now.toString());
             SubscriptionRepository.putLatestTimestamp(objectMapper, row, field, earlier);
             assertThat(row.get(field).textValue()).isEqualTo(now.toString());
-            Instant slightSkew = now.plusSeconds(30);
+            Instant slightSkew = now.plusSeconds(360);
             row.put(field, slightSkew.toString());
             SubscriptionRepository.putLatestTimestamp(objectMapper, row, field, now);
             assertThat(row.get(field).textValue()).isEqualTo(slightSkew.toString());
@@ -544,7 +580,7 @@ class SubscriptionRepositoryTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("delivery or subscription changed too frequently to finalize success")
                 .hasNoCause();
-        verify(jedis, times(128)).eval(anyString(), anyList(), anyList());
+        verify(jedis, times(SubscriptionRepository.MAX_CAS_ATTEMPTS)).eval(anyString(), anyList(), anyList());
     }
 
     @Test

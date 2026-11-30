@@ -4,6 +4,9 @@ import io.runcycles.events.model.Delivery;
 import io.runcycles.events.model.Event;
 import io.runcycles.events.model.Subscription;
 
+import java.net.InetAddress;
+import java.util.List;
+
 public interface Transport {
 
     String type();
@@ -20,9 +23,12 @@ public interface Transport {
      * {@code traceparent_inbound_valid=false} and default trace-flags
      * to {@code "01"}.
      *
+     * The connector must use the addresses that passed URL policy for this attempt.
+     *
      * <p>Spec reference: cycles-governance-admin-v0.1.25.yaml
      * info.version 0.1.25.28 ({@code WebhookDelivery.trace_flags}
      * and {@code WebhookDelivery.traceparent_inbound_valid}).
      */
-    TransportResult deliver(Event event, Subscription subscription, String signingSecret, Delivery delivery);
+    TransportResult deliver(Event event, Subscription subscription, String signingSecret, Delivery delivery,
+                            List<InetAddress> approvedAddresses);
 }

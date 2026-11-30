@@ -119,7 +119,7 @@ class RecoveredDeliveryBoundaryTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), org.mockito.ArgumentMatchers.anyBoolean());
         // Terminal handling still acks the recovered delivery so it leaves the queue.
         verify(queueRepository).ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE);

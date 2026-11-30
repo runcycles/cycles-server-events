@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## Webhook response recovery and destination validation
+
+Terminal HTTP outcomes carry their original dispatch and completion timestamps through recovery. When subscription finalization fails, the worker saves the terminal status, attempt count and pending health work under the active owner and target fence. The same subscription reservation protects recovery, which completes accounting and stages any required lifecycle events. The Redis checkpoint follows the delivery TTL.
+
+A missing source trace is bound to the delivery before HTTP. Missing or blank event tenants fail before transport for every subscription owner. Legacy system-owned lifecycle events use the system sentinel in both the envelope and payload. Timestamp repair tolerates a year of clock skew, and retry commits distinguish top-level Redis ACL refusals from errors raised inside the script without relying on version-specific error text.
+
+The transport connects to a checked address with the original hostname for TLS and HTTP. Its default policy includes IPv6 translation and 6to4 ranges. All-zero trace IDs remain invalid under the protocol tracing contract.
+
 ## 2026-11-30 — Release preparation for 0.1.25.29
 
 The Maven revision, version example, and load-test image default are aligned at 0.1.25.29. The release includes PR #191. The retry, tracing, and evidence verification results are recorded below.
@@ -860,9 +868,6 @@ architectural rather than a correctness blocker for this release:
   Per-subscription or tenant-partitioned leases are the preferred future design;
 - delayed retry completion can still occur after a later event under
   at-least-once exponential backoff;
-- `java.net.http.HttpClient` resolves the hostname again after the delivery-time
-  URL guard, leaving a narrow DNS-rebinding/TOCTOU residual that requires a
-  connect-to-validated-address transport or egress proxy to eliminate fully;
 - the Jedis 7 `JedisPool` compatibility API is deprecated, though supported;
   a follow-up migration to `RedisClient` removes the compile warning; and
 - dispatcher-generated meta-events are atomically staged, durably and
