@@ -316,7 +316,7 @@ class WebhookTransportTest {
         try {
             var result = shortDeadline.deliver(testEvent(), testSubscription("/no-headers"), null, null, LOOPBACK);
             assertThat(result.getStatusCode()).isZero();
-            assertThat(result.getErrorMessage()).isEqualTo("Webhook response timed out");
+            assertThat(result.getErrorMessage()).containsIgnoringCase("timeout");
             assertThat(result.wasDispatched()).isTrue();
         } finally {
             release.countDown();

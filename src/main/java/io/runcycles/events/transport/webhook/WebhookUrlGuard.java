@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
  * </ul>
  *
  * <p>Wire-policy semantics follow the admin plane's {@code WebhookUrlValidator}
- * (same config key, CIDR matching incl. IPv4-mapped IPv6, and glob dialect).
+ * (same config key and CIDR matching, including IPv4-mapped IPv6).
  * This delivery-side parser is deliberately stricter for malformed CIDRs:
  * an indeterminate blocklist is rejected rather than partially ignored.
  *
@@ -272,16 +272,36 @@ public class WebhookUrlGuard {
         }
     }
 
-    private static final Pattern GLOB_META = Pattern.compile("[+?()\\[\\]{}|^$\\\\]");
+    // The rule authority may contain wildcards, so URI.getHost() cannot parse it directly.
+    private static final Pattern RULE_AUTHORITY = Pattern.compile("(\\[[0-9a-fA-F:.]+\\]|[^:@\\[\\]]+)(?::([0-9*]+))?");
 
     boolean matchesGlob(String url, String pattern) {
-        // Escape all regex metacharacters except * and ., then convert glob wildcards
-        String escaped = GLOB_META.matcher(pattern).replaceAll("\\\\$0");
-        String regex = escaped.replace(".", "\\.").replace("*", ".*");
+        if (pattern == null) return false;
         try {
-            return url.matches(regex);
-        } catch (Exception e) {
+            var target = okhttp3.HttpUrl.get(url).uri();
+            URI rule = URI.create(pattern);
+            if (rule.getRawAuthority() == null || target.getRawUserInfo() != null
+                    || !target.getScheme().equalsIgnoreCase(rule.getScheme())) return false;
+            var authority = RULE_AUTHORITY.matcher(rule.getRawAuthority());
+            if (!authority.matches()) return false;
+            String hostPattern = authority.group(1).toLowerCase(java.util.Locale.ROOT);
+            int defaultPort = okhttp3.HttpUrl.defaultPort(target.getScheme());
+            int port = target.getPort() == -1 ? defaultPort : target.getPort();
+            String portPattern = authority.group(2) == null ? Integer.toString(defaultPort) : authority.group(2);
+            String path = rule.getRawPath().isEmpty() ? "/" : rule.getRawPath();
+            return glob(target.getHost(), hostPattern, ".*") && glob(Integer.toString(port), portPattern, "[0-9]*")
+                    && glob(target.getRawPath(), path, "[^/]*")
+                    && glob(target.getRawQuery(), rule.getRawQuery(), ".*")
+                    && glob(target.getRawFragment(), rule.getRawFragment(), ".*");
+        } catch (IllegalArgumentException malformed) {
             return false;
         }
+    }
+
+    private static boolean glob(String value, String pattern, String wildcard) {
+        if (value == null || pattern == null) return value == pattern;
+        String regex = java.util.Arrays.stream(pattern.split("\\*", -1))
+                .map(Pattern::quote).collect(java.util.stream.Collectors.joining(wildcard));
+        return value.matches(regex);
     }
 }

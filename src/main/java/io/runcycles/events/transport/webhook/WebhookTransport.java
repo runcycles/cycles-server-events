@@ -23,7 +23,6 @@ import org.springframework.boot.info.BuildProperties;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.URI;
@@ -162,7 +161,10 @@ public class WebhookTransport implements Transport {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            String error = e instanceof InterruptedIOException ? "Webhook response timed out" : e.getMessage();
+            String error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            if (e instanceof java.io.InterruptedIOException && Thread.currentThread().isInterrupted()) {
+                error = "Webhook delivery interrupted";
+            }
             int elapsed = (int) (System.currentTimeMillis() - start);
             LOG.warn("Webhook delivery transport failed: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} target_host={} latency_ms={} trace_id={} exception_class={} error={}",
                     safe(delivery != null ? delivery.getDeliveryId() : null),

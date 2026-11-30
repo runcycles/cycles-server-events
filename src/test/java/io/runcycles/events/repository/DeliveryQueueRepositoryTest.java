@@ -224,14 +224,14 @@ class DeliveryQueueRepositoryTest {
                 eq(List.of("dispatch:failed", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:processing:claim_owner",
                         "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions", "dispatch:sending:claim_owner", "dispatch:sending:claimed_at")),
-                eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record", "", "ADMISSION")));
+                eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record", "", "ADMISSION", "")));
     }
 
     @Test
     void corruptEventQuarantineIncludesTheEventId() {
         var claim = new ClaimedDelivery("del", "owner");
         when(jedis.eval(anyString(), anyList(),
-                eq(List.of("del", "owner", "500", "10000", "corrupt_event", "evt", "ADMISSION")))).thenReturn(1L);
+                eq(List.of("del", "owner", "500", "10000", "corrupt_event", "evt", "ADMISSION", "")))).thenReturn(1L);
         assertThat(repository.deadLetterCorruptOwned(claim, 500, "evt")).isTrue();
     }
 

@@ -27,6 +27,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,6 +75,25 @@ class DeliveryHandlerTest {
                         WebhookStatus.ACTIVE));
         // Mockito's default null return = "URL allowed"; individual tests
         // stub a violation reason to exercise the blocked path.
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void recoveredRetryRecordsItsOriginalDispatchWithoutLoadingTheEvent(boolean dispatched) {
+        var row = pendingDelivery();
+        row.setStatus(DeliveryStatus.RETRYING);
+        row.setNextRetryAt(Instant.EPOCH);
+        row.setRetryCommit(new Delivery.RetryCommit("sub-1", "t-1", 2, dispatched ? Instant.EPOCH : null));
+        var claim = new ClaimedDelivery("del-1", "owner", DeliveryQueueRepository.Stage.SEND, "sub-1");
+        when(deliveryRepository.findById("del-1")).thenReturn(row);
+        assertThat(handler.routingTenant(claim)).isNull();
+        when(deliveryRepository.updateOwnedAndScheduleRetry(row, claim, 0L, dispatched))
+                .thenThrow(new IllegalStateException("schedule unavailable")).thenReturn(true);
+        assertThatThrownBy(() -> handler.handle(claim)).hasMessage("schedule unavailable");
+        assertThat(handler.handle(claim)).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
+        verify(deliveryRepository, never()).checkpointRetry(any(), any(), any());
+        verifyNoInteractions(eventRepository, subscriptionRepository, transport);
+        assertThat(row.getDispatchStartedAt()).isEqualTo(dispatched ? Instant.EPOCH : null);
     }
 
     @Test
@@ -969,6 +989,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         Subscription sub = activeSubscription();
         sub.setTenantId(owner);
+        sub.setDisableAfterFailures(0); // stored legacy subscriptions can predate schema validation
         String expectedTenant = owner == null ? "__system__" : owner;
         sub.setConsecutiveFailures(10); // becomes 11 > disableAfterFailures
         when(subscriptionRepository.finalizeDeliveryFailure(
@@ -994,6 +1015,10 @@ class DeliveryHandlerTest {
         // convention on all webhook.* lifecycle emits.
         assertThat(emitted.getScope()).isNull();
         assertThat(emitted.getSource()).isEqualTo("cycles-events");
+        Event alert = captor.getAllValues().stream()
+                .filter(e -> "system.webhook_delivery_failed".equals(e.getEventType())).findFirst().orElseThrow();
+        assertThat(alert.getTenantId()).isEqualTo("__system__");
+        assertThat(((Map<?, ?>)alert.getData().get("details")).get("tenant_id")).isEqualTo(expectedTenant);
         assertThat(emitted.getCorrelationId()).isEqualTo("webhook_auto_disable:sub-1:del-1");
         assertThat(emitted.getActor()).isNotNull();
         assertThat(emitted.getActor().getType()).isEqualTo("system");
@@ -1339,9 +1364,11 @@ class DeliveryHandlerTest {
                 eq("sub-1"), eq(claimed("del-1")), eq(delivery), any(), eq(10), any(), any(), anyBoolean()))
                 .thenThrow(new IllegalStateException("redis down"));
 
+        var diskFailure = new IllegalStateException("checkpoint write refused");
+        when(deliveryRepository.checkpointTerminal(any(), any(), any())).thenThrow(diskFailure);
         assertThatThrownBy(() -> handler.handle(claimed("del-1")))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("redis down");
+                .hasMessageContaining("redis down").hasSuppressedException(diskFailure);
 
         verify(eventRepository, never()).save(any());
         verify(deliveryRepository, never()).updateOwned(any(), any());
@@ -1372,8 +1399,9 @@ class DeliveryHandlerTest {
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any()))
                 .thenThrow(new IllegalStateException("still unreadable"))
-                .thenReturn(new DeliverySuccessUpdate(true, true, true));
+                .thenReturn(new DeliverySuccessUpdate(false, true, true), new DeliverySuccessUpdate(true, true, true));
         assertThatThrownBy(() -> handler.handle(claimed("del-1"))).hasMessage("still unreadable");
+        assertThatThrownBy(() -> handler.handle(claimed("del-1"))).isInstanceOf(DeliveryHandler.RecoverableDeliveryException.class);
         assertThat(handler.handle(claimed("del-1"))).isEqualTo(DeliveryQueueRepository.TenantPosition.RELEASE);
         assertThat(delivery.getDispatchStartedAt()).isEqualTo(Instant.EPOCH);
         verify(deliveryRepository, never()).checkpointTerminal(any(), any(), any());

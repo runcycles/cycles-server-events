@@ -397,6 +397,28 @@ class WebhookUrlGuardTest {
     }
 
     @Test
+    void patternsRespectOriginAndPathBoundaries() {
+        String rule = "https://*.example.test/hooks/*";
+        assertThat(guard.matchesGlob("https://api.example.test:443/hooks/item", rule)).isTrue();
+        assertThat(guard.matchesGlob("https://api.example.test:8443/hooks/item", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test:8443/hooks/item", "https://*.example.test:8443/hooks/*")).isTrue();
+        assertThat(guard.matchesGlob("https://[2001:db8::1]/", "https://[2001:db8::1]/*")).isTrue();
+        assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test:invalid/")).isFalse();
+        assertThat(guard.matchesGlob("https://elsewhere.test/hooks/item", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/hooks/nested/item", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/other", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/hooks/item", "invalid")).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/", null)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/", "http://api.example.test/")).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test:443")).isTrue();
+        assertThat(guard.matchesGlob("https://api.example.test/?mode=one", "https://api.example.test/?mode=*")).isTrue();
+        assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test/?mode=*")).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/?mode=one", "https://api.example.test/")).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/#v2", "https://api.example.test/#v1")).isFalse();
+        assertThat(guard.matchesGlob("https://operator@api.example.test/", "https://api.example.test/")).isFalse();
+    }
+
+    @Test
     void globEscapesRegexMetacharacters() {
         assertThat(guard.matchesGlob("https://a.example.com/x", "https://*.example.com/*")).isTrue();
         // '.' must be literal — "exampleXcom" must not match

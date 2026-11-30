@@ -20,7 +20,6 @@ import io.runcycles.events.repository.DeliveryQueueRepository.TenantPosition;
 import io.runcycles.events.repository.DeliveryRepository;
 import io.runcycles.events.repository.EventRepository;
 import io.runcycles.events.repository.SubscriptionRepository;
-import io.runcycles.events.repository.SubscriptionRepository.DeliverySuccessUpdate;
 import io.runcycles.events.repository.SubscriptionRepository.TerminalFailureUpdate;
 import io.runcycles.events.transport.Transport;
 import io.runcycles.events.transport.TransportResult;
@@ -90,7 +89,8 @@ public class DeliveryHandler {
     /** Source events are immutable. Reload at dispatch for validation and current policy checks. */
     public String routingTenant(ClaimedDelivery claim) {
         Delivery delivery = deliveryRepository.findById(claim.deliveryId());
-        if (delivery == null || delivery.getStatus() == DeliveryStatus.SUCCESS || delivery.getStatus() == DeliveryStatus.FAILED) return null;
+        if (delivery == null || delivery.getRetryCommit() != null
+                || delivery.getStatus() == DeliveryStatus.SUCCESS || delivery.getStatus() == DeliveryStatus.FAILED) return null;
         Event event = eventRepository.findById(delivery.getEventId());
         return event == null ? null : event.getTenantId();
     }
@@ -135,6 +135,12 @@ public class DeliveryHandler {
         if (claim.stage() == DeliveryQueueRepository.Stage.SEND
                 && !delivery.getSubscriptionId().equals(claim.subscriptionId())) {
             throw new DeliveryQueueRepository.DeliveryTargetChangedException();
+        }
+
+        var retry = delivery.getRetryCommit();
+        if (retry != null) {
+            delivery.setDispatchStartedAt(retry.dispatchedAt());
+            return commitRetry(claim, delivery, retry);
         }
 
         // Skip stale deliveries (e.g., after prolonged outage)
@@ -186,7 +192,12 @@ public class DeliveryHandler {
         // Non-fatal shape check (warn + metric, never blocks delivery)
         validator.validate(event);
 
-        Subscription sub = subscriptionRepository.findById(delivery.getSubscriptionId());
+        Subscription sub;
+        try {
+            sub = subscriptionRepository.findById(delivery.getSubscriptionId());
+        } catch (SubscriptionRepository.CorruptSubscriptionException corrupt) {
+            throw new DeliveryRepository.CorruptDeliveryRecordException(deliveryId, "subscription record is corrupt", corrupt);
+        }
         if (sub == null) {
             LOG.warn("Webhook delivery cannot load subscription: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} trace_id={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(delivery.getEventType()),
@@ -329,13 +340,24 @@ public class DeliveryHandler {
             }
         } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
             throw changed;
+        } catch (IllegalArgumentException invalid) {
+            throw invalid;
         } catch (RuntimeException unavailable) {
             // The delivery and receipt share the original TTL and generation/target fence. A retry
             // sees a terminal state even if subscription parsing or optimistic locking keeps failing.
-            if (delivery.getTerminalHealth() == null) deliveryRepository.checkpointTerminal(delivery, claim, health);
+            if (delivery.getTerminalHealth() == null) {
+                try {
+                    deliveryRepository.checkpointTerminal(delivery, claim, health);
+                } catch (RuntimeException checkpointFailure) {
+                    unavailable.addSuppressed(checkpointFailure);
+                }
+            }
             throw unavailable;
         }
         if (!applied) {
+            if (delivery.getTerminalHealth() != null) {
+                throw new RecoverableDeliveryException("checkpoint_changed", "Refresh the terminal delivery checkpoint");
+            }
             LOG.warn("Webhook terminal result discarded after ownership or state change: delivery_id={}", safe(delivery.getDeliveryId()));
             return;
         }
@@ -368,7 +390,6 @@ public class DeliveryHandler {
         RetryPolicy policy = sub.getRetryPolicy() != null ? sub.getRetryPolicy() : RetryPolicy.builder().build();
         int maxRetries = policy.getMaxRetries() != null ? policy.getMaxRetries() : 5;
 
-        String reason = failureReason(result.getStatusCode());
         if (delivery.getAttempts() > maxRetries) {
             String requestId = event.getRequestId();
             Instant failedAt = Instant.now();
@@ -398,20 +419,36 @@ public class DeliveryHandler {
         delivery.setResponseTimeMs(result.getLatencyMs() >= 0 ? result.getLatencyMs() : null);
         delivery.setErrorMessage(result.getErrorMessage());
         delivery.setNextRetryAt(Instant.ofEpochMilli(nextRetryAt));
-        if (!deliveryRepository.updateOwnedAndScheduleRetry(delivery, claim, nextRetryAt, result.wasDispatched())) {
-            return TenantPosition.RELEASE;
+        return commitRetry(claim, delivery, new Delivery.RetryCommit(delivery.getSubscriptionId(), sub.getTenantId(),
+                maxRetries, result.wasDispatched() ? delivery.getDispatchStartedAt() : null));
+    }
+
+    private TenantPosition commitRetry(ClaimedDelivery claim, Delivery delivery, Delivery.RetryCommit receipt) {
+        try {
+            if (!deliveryRepository.updateOwnedAndScheduleRetry(delivery, claim, delivery.getNextRetryAt().toEpochMilli(), receipt.dispatchedAt() != null)) {
+                return TenantPosition.RELEASE;
+            }
+        } catch (DeliveryQueueRepository.DeliveryTargetChangedException | DeliveryRepository.CorruptDeliveryRecordException fenced) {
+            throw fenced;
+        } catch (RuntimeException unavailable) {
+            if (delivery.getRetryCommit() == null) {
+                try {
+                    deliveryRepository.checkpointRetry(delivery, claim, receipt);
+                } catch (RuntimeException checkpointFailure) {
+                    unavailable.addSuppressed(checkpointFailure);
+                }
+            }
+            throw unavailable;
         }
-
-        metrics.recordDeliveryFailure(sub.getTenantId(), delivery.getEventType(), reason,
-                result.getLatencyMs());
-        metrics.recordDeliveryRetried(sub.getTenantId(), delivery.getEventType());
-
+        int statusCode = delivery.getResponseStatus() == null ? 0 : delivery.getResponseStatus();
+        int latency = delivery.getResponseTimeMs() == null ? -1 : delivery.getResponseTimeMs();
+        String reason = failureReason(statusCode);
+        metrics.recordDeliveryFailure(receipt.tenantId(), delivery.getEventType(), reason, latency);
+        metrics.recordDeliveryRetried(receipt.tenantId(), delivery.getEventType());
         LOG.info("Webhook delivery scheduled for retry: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} status={} attempts={} max_retries={} next_retry_at={} latency_ms={} trace_id={} reason={}",
-                safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(delivery.getEventType()), safe(sub.getSubscriptionId()),
-                safe(sub.getTenantId()), result.getStatusCode(), delivery.getAttempts(), maxRetries,
-                delivery.getNextRetryAt(), result.getLatencyMs(), safe(delivery.getTraceId()), safe(reason));
-        // The retry transaction releases dispatched attempts. An unsent head
-        // must retain its position when we remove the processing claim.
+                safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(delivery.getEventType()), safe(receipt.subscriptionId()),
+                safe(receipt.tenantId()), statusCode, delivery.getAttempts(), receipt.maxRetries(), delivery.getNextRetryAt(),
+                latency, safe(delivery.getTraceId()), safe(reason));
         return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.CLAIM_RESOLVED : TenantPosition.RETAIN;
     }
 
@@ -468,7 +505,7 @@ public class DeliveryHandler {
                                                          TransportResult result, String requestId) {
         Map<String, Object> details = new LinkedHashMap<>();
         details.put("subscription_id", sub.getSubscriptionId());
-        details.put("tenant_id", sub.getTenantId());
+        details.put("tenant_id", sub.getTenantId() == null ? WebhookOwnershipBoundary.SYSTEM_TENANT : sub.getTenantId());
         details.put("delivery_id", delivery.getDeliveryId());
         details.put("event_id", delivery.getEventId());
         if (delivery.getEventType() != null) {

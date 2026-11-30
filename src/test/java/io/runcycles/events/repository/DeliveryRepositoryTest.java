@@ -286,7 +286,7 @@ class DeliveryRepositoryTest {
                         "dispatch:processing:claim_owner", "dispatch:retry", "dispatch:ordering:members", "dispatch:pending", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions", "delivery:del-1")),
                 eq(java.util.List.of(objectMapper.writeValueAsString(delivery),
-                        "del-1", "token", "1234", "unsent", "ADMISSION", "skip", "", "", "")));
+                        "del-1", "token", "1234", "unsent", "ADMISSION", "skip", "", "", "", "")));
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(delivery, claim, -1))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(
@@ -299,7 +299,7 @@ class DeliveryRepositoryTest {
         var claim = new ClaimedDelivery("del", "owner");
         var row = Delivery.builder().deliveryId("del").status(DeliveryStatus.RETRYING).responseStatus(503).build();
         when(jedis.eval(anyString(), anyList(),
-                eq(java.util.List.of(objectMapper.writeValueAsString(row), "del", "owner", "1234", "sent", "ADMISSION", "skip", "", "", ""))))
+                eq(java.util.List.of(objectMapper.writeValueAsString(row), "del", "owner", "1234", "sent", "ADMISSION", "skip", "", "", "", ""))))
                 .thenReturn(1L);
         assertThat(repository.updateOwnedAndScheduleRetry(row, claim, 1234)).isTrue();
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(null, claim, 1234))
@@ -314,7 +314,7 @@ class DeliveryRepositoryTest {
         when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-5L, 1L);
         assertThat(repository.updateOwnedAndScheduleRetry(row, new ClaimedDelivery("del", "owner"), 100, true)).isTrue();
         verify(jedis).eval(anyString(), anyList(), eq(java.util.List.of(objectMapper.writeValueAsString(row),
-                "del", "owner", "100", "sent", "ADMISSION", "present", adminEdit, adminEdit, "")));
+                "del", "owner", "100", "sent", "ADMISSION", "present", adminEdit, adminEdit, "", "")));
     }
 
     @Test
@@ -381,14 +381,84 @@ class DeliveryRepositoryTest {
         when(jedis.get("delivery:del")).thenReturn(null, "{bad", "{\"trace_id\":\"" + original + "\"}");
         assertThat(repository.bindTrace(claim, candidate)).isNull();
         assertThatThrownBy(() -> repository.bindTrace(claim, candidate)).isInstanceOf(CorruptDeliveryRecordException.class);
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, 0L, -6L);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, 0L, -6L, -4L);
         assertThat(repository.bindTrace(claim, candidate)).isEqualTo(original);
         assertThat(repository.bindTrace(claim, candidate)).isNull();
         assertThatThrownBy(() -> repository.bindTrace(claim, candidate))
                 .isInstanceOf(DeliveryQueueRepository.DeliveryTargetChangedException.class);
-        when(jedis.get("delivery:del")).thenReturn("{}");
+        assertThatThrownBy(() -> repository.bindTrace(claim, candidate))
+                .isInstanceOf(CorruptDeliveryRecordException.class);
+        when(jedis.get("delivery:del")).thenReturn("null", "{}");
+        assertThatThrownBy(() -> repository.bindTrace(claim, candidate)).isInstanceOf(CorruptDeliveryRecordException.class);
         when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
         assertThat(repository.bindTrace(claim, candidate)).isEqualTo(candidate);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "SUCCESS,current,true", "FAILED,current,true", "SUCCESS,legacy,true", "FAILED,staged,true",
+            "SUCCESS,staged,false", "FAILED,missing-disable,false", "SUCCESS,extra-disable,false",
+            "FAILED,changed-status,false", "FAILED,changed-outcome,false", "FAILED,changed-target,false",
+            "FAILED,missing-completion,false"})
+    void storedTerminalReceiptMustDescribeTheSameDelivery(DeliveryStatus status, String change, boolean valid) throws Exception {
+        var event = io.runcycles.events.model.Event.builder().eventType("webhook.disabled").build();
+        var task = io.runcycles.events.model.DispatcherEventTask.create("task", event);
+        boolean failure = status == DeliveryStatus.FAILED;
+        var receipt = new Delivery.TerminalHealth("sub", "tenant", Instant.EPOCH, 10,
+                failure ? task : null, failure ? task : null, false);
+        var delivery = Delivery.builder().deliveryId("del").subscriptionId("sub").eventId("evt")
+                .status(status).completedAt(Instant.EPOCH).attemptedAt(Instant.EPOCH).terminalHealth(receipt).build();
+        com.fasterxml.jackson.databind.node.ObjectNode row = objectMapper.valueToTree(delivery);
+        var health = (com.fasterxml.jackson.databind.node.ObjectNode)row.get("_terminal_health");
+        switch (change) {
+            case "legacy" -> health.remove("outcome");
+            case "staged" -> health.put("failureStaged", true);
+            case "missing-disable" -> health.remove("disabled");
+            case "extra-disable" -> health.set("disabled", objectMapper.valueToTree(task));
+            case "changed-status" -> row.put("status", "SUCCESS");
+            case "changed-outcome" -> health.put("outcome", "SUCCESS");
+            case "changed-target" -> row.put("subscription_id", "reassigned");
+            case "missing-completion" -> row.remove("completed_at");
+            default -> { }
+        }
+        String raw = objectMapper.writeValueAsString(row);
+        when(jedis.get("delivery:del")).thenReturn(raw);
+        if (valid) assertThat(repository.findById("del").getCheckpointSnapshot()).isEqualTo(raw);
+        else assertThatThrownBy(() -> repository.findById("del"))
+                .isInstanceOfSatisfying(CorruptDeliveryRecordException.class, ex -> assertThat(ex.snapshot()).isEqualTo(raw));
+    }
+
+    @Test
+    void recoveredRetryChecksTheSnapshotAndKeepsItsOriginalTimestamp() {
+        var delivery = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING)
+                .nextRetryAt(Instant.ofEpochMilli(50)).attemptedAt(Instant.EPOCH).build();
+        delivery.setCheckpointSnapshot("stored receipt");
+        var claim = new ClaimedDelivery("del", "owner");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-7L);
+        assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(delivery, claim, 50, false))
+                .hasRootCauseMessage("Retry checkpoint changed during recovery");
+        verify(jedis).eval(anyString(), anyList(), argThat((java.util.List<String> args) -> args.get(9).equals("stored receipt")));
+    }
+
+    @Test
+    void invalidPersistedRetryCheckpointsCarryTheExactRecordForQuarantine() throws Exception {
+        var delivery = Delivery.builder().deliveryId("del").subscriptionId("sub").eventId("evt")
+                .status(DeliveryStatus.RETRYING).attemptedAt(Instant.EPOCH).build();
+        delivery.setRetryCommit(new Delivery.RetryCommit("sub", "tenant", 1, null));
+        String missingDeadline = objectMapper.writeValueAsString(delivery);
+        delivery.setNextRetryAt(Instant.EPOCH.plusSeconds(1));
+        delivery.setStatus(DeliveryStatus.SUCCESS);
+        String wrongStatus = objectMapper.writeValueAsString(delivery);
+        delivery.setStatus(DeliveryStatus.RETRYING);
+        String valid = objectMapper.writeValueAsString(delivery);
+        var changed = (com.fasterxml.jackson.databind.node.ObjectNode)objectMapper.readTree(valid);
+        changed.put("subscription_id", "new");
+        when(jedis.get("delivery:del")).thenReturn(missingDeadline, changed.toString(), wrongStatus, valid);
+        for (int i = 0; i < 3; i++) {
+            assertThatThrownBy(() -> repository.findById("del")).isInstanceOfSatisfying(CorruptDeliveryRecordException.class,
+                    error -> assertThat(error.snapshot()).isNotEmpty());
+        }
+        assertThat(repository.findById("del").getCheckpointSnapshot()).isEqualTo(valid);
     }
 
     @Test

@@ -441,6 +441,8 @@ Contributions of a packaged dashboard JSON are welcome.
 
 ### Upgrading dispatch workers
 
+Before starting workers that write retry checkpoints, stop senders running 0.1.25.30 or earlier. Those versions can send a retry before its saved schedule has been reconciled. Before rollback, drain pending checkpoints with the upgraded workers and a writable Redis retry queue.
+
 Stop senders running 0.1.25.29 or earlier before starting workers that create terminal response checkpoints. An older worker can acknowledge a terminal row carrying pending subscription health work. Before rolling back, let upgraded senders finish these checkpoints while the subscription rows are healthy. A checkpoint retains the delivery TTL and its reservation until reconciliation.
 
 For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starting upgraded replicas. The new workers route the existing producer queue into durable tenant send queues. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
