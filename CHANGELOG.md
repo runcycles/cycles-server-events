@@ -20,6 +20,14 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.30] — 2026-11-30
+
+- **Upgrade from 0.1.25.29 or earlier.** Stop older senders before starting 0.1.25.30. Before rolling back, let upgraded workers finish pending subscription health updates. Older workers can acknowledge a delivery while that work is still pending. [Upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers)
+- When a subscription health update fails after a terminal HTTP response, workers save the outcome and finish accounting during recovery without repeating the POST. Retries also retain their attempt count and schedule when Redis denies access to the subscription health record.
+- The webhook client connects directly to an IP address approved for that attempt and uses the original hostname for TLS and HTTP. The default guard also blocks IPv6 translation and 6to4 ranges.
+- A generated trace ID now persists across retries and appears in the signed payload, headers and delivery failure event. Events missing a tenant fail before dispatch for all subscription owners. Disable events for legacy ownerless subscriptions use `__system__`.
+- Subscription health records the dispatch start in `last_triggered_at`. A slow worker preserves newer timestamps from other replicas. The next update repairs a stored value more than 365 days ahead.
+
 ## [0.1.25.29] — 2026-11-30
 
 - Webhook workers now persist a dispatched retry's attempt count and deadline even when they cannot update the subscription's `last_triggered_at`. Repeated HTTP failures can reach the configured retry limit.

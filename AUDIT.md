@@ -1,6 +1,6 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
-## Webhook response recovery and destination validation
+## 2026-11-30 — Webhook response recovery and destination validation in 0.1.25.30
 
 Terminal HTTP outcomes carry their original dispatch and completion timestamps through recovery. When subscription finalization fails, the worker saves the terminal status, attempt count and pending health work under the active owner and target fence. The same subscription reservation protects recovery, which completes accounting and stages any required lifecycle events. The Redis checkpoint follows the delivery TTL.
 
