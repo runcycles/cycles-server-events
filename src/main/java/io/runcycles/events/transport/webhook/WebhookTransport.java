@@ -79,13 +79,14 @@ public class WebhookTransport implements Transport {
         String traceId = null;
         try {
             traceId = traceContext.resolveOrMintTraceId(event);
-            String payload = objectMapper.writeValueAsString(event);
+            String payload = objectMapper.writeValueAsString(event.withTraceId(traceId));
             targetUri = URI.create(subscription.getUrl());
             // Preserve inbound sampling decision when the originating HTTP
             // request carried a valid traceparent; otherwise the spec
             // requires defaulting to "01" (sampled). See cycles-protocol-v0
             // §CORRELATION AND TRACING, cycles-governance-admin v0.1.25.28.
             String traceFlags = (delivery != null
+                    && traceId.equals(event.getTraceId())
                     && Boolean.TRUE.equals(delivery.getTraceparentInboundValid()))
                     ? delivery.getTraceFlags() : null;
             var body = HttpRequest.BodyPublishers.ofString(payload);

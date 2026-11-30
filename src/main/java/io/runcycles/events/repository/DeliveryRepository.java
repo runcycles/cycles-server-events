@@ -16,7 +16,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisAccessControlException;
 import redis.clients.jedis.exceptions.JedisDataException;
+import redis.clients.jedis.exceptions.JedisException;
 
 import java.time.Instant;
 import java.util.List;
@@ -25,6 +27,8 @@ import java.util.List;
 public class DeliveryRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(DeliveryRepository.class);
+    // Refresh a stale subscription snapshot once before committing the retry by itself.
+    private static final int MAX_TRIGGER_SNAPSHOTS = 2;
     private static final String CHECK_OWNED_DELIVERY_LUA = """
             if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return -1 end
             local current = redis.call('GET', KEYS[1])
@@ -48,8 +52,8 @@ public class DeliveryRepository {
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
             DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + CHECK_OWNED_DELIVERY_LUA + """
             if ARGV[6] == 'SEND' and not redis.call('LPOS', KEYS[6], ARGV[2]) then error('Owned send is missing from the in-flight list') end
-            if ARGV[7] == 'present' and redis.call('GET', KEYS[11]) ~= ARGV[8] then return -5 end
-            if ARGV[7] == 'absent' and redis.call('EXISTS', KEYS[11]) == 1 then return -5 end
+            if ARGV[7] == 'present' and redis.pcall('GET', KEYS[11]) ~= ARGV[8] then return -5 end
+            if ARGV[7] == 'absent' and redis.pcall('EXISTS', KEYS[11]) ~= 0 then return -5 end
             local lane, successor = prepare_finish(ARGV[6], KEYS[8], KEYS[9], ARGV[2], KEYS[10])
             redis.call('ZSCORE', KEYS[3], ARGV[2])
             if ARGV[6] == 'SEND' then
@@ -57,7 +61,6 @@ public class DeliveryRepository {
             end
             if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
             """ + WRITE_DELIVERY_LUA + """
-            if ARGV[7] == 'present' then redis.call('SET', KEYS[11], ARGV[9], 'KEEPTTL') end
             redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
             if ARGV[6] == 'SEND' then
               finish_send(lane, successor, KEYS[8], KEYS[9], ARGV[2], KEYS[10], ARGV[5] == 'unsent')
@@ -65,6 +68,8 @@ public class DeliveryRepository {
               redis.call('ZREM', KEYS[7], ARGV[2])
               redis.call('HDEL', KEYS[2], ARGV[2])
             end
+            if ARGV[7] == 'omit' then return 2 end
+            if ARGV[7] == 'present' and redis.pcall('SET', KEYS[11], ARGV[9], 'KEEPTTL').err then return 2 end
             return 1
             """;
 
@@ -179,37 +184,46 @@ public class DeliveryRepository {
         if (nextRetryAtMillis < 0) {
             throw new IllegalArgumentException("next retry time must be non-negative");
         }
-        try (Jedis jedis = jedisPool.getResource()) {
+        try {
             String json = objectMapper.writeValueAsString(delivery);
             boolean recordDispatch = requestDispatched && delivery.getSubscriptionId() != null;
             String deliveryKey = "delivery:" + delivery.getDeliveryId();
             String subscriptionKey = recordDispatch ? "webhook:" + delivery.getSubscriptionId() : deliveryKey;
-            List<String> keys = List.of(deliveryKey, claim.ownerKey(),
-                    DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
-                    DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
-                    DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY,
-                    DeliveryQueueRepository.SEND_SUBSCRIPTIONS, subscriptionKey);
             Instant dispatchedAt = Instant.now();
             Object updated;
-            for (int attempt = 1; ; attempt++) {
-                String current = recordDispatch ? jedis.get(subscriptionKey) : null;
-                String replacement = "";
-                if (current != null) {
-                    if (!(objectMapper.readTree(current) instanceof ObjectNode subscription)) {
-                        throw new IllegalStateException("webhook subscription must be a JSON object");
-                    }
-                    SubscriptionRepository.putLatestTimestamp(objectMapper, subscription, "last_triggered_at", dispatchedAt);
-                    replacement = objectMapper.writeValueAsString(subscription);
+            String target = claim.commitTarget();
+            int snapshotsLeft = MAX_TRIGGER_SNAPSHOTS;
+            while (true) {
+                TriggerUpdate trigger = TriggerUpdate.SKIP;
+                if (recordDispatch) {
+                    trigger = snapshotsLeft > 0 ? readTriggerUpdate(subscriptionKey, dispatchedAt) : TriggerUpdate.OMIT;
+                    snapshotsLeft--;
                 }
-                String expected = !recordDispatch ? "skip" : current == null ? "absent" : "present";
-                updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA, keys, List.of(json,
-                        claim.deliveryId(), claim.claimToken(), Long.toString(nextRetryAtMillis),
-                        requestDispatched ? "sent" : "unsent", claim.stage().name(), expected,
-                        current == null ? "" : current, replacement, claim.commitTarget()));
+                List<String> keys = List.of(deliveryKey, claim.ownerKey(),
+                        DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
+                        DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
+                        DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY,
+                        DeliveryQueueRepository.SEND_SUBSCRIPTIONS, trigger == TriggerUpdate.OMIT ? deliveryKey : subscriptionKey);
+                try (Jedis jedis = jedisPool.getResource()) {
+                    updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA, keys, List.of(json,
+                            claim.deliveryId(), claim.claimToken(), Long.toString(nextRetryAtMillis),
+                            requestDispatched ? "sent" : "unsent", claim.stage().name(), trigger.mode(),
+                            trigger.current(), trigger.replacement(), target));
+                } catch (JedisAccessControlException denied) {
+                    // Redis rejects EVAL's declared keys before running the script. Retry that
+                    // specific rejection once without the optional subscription key.
+                    if (!"NOPERM No permissions to access a key".equals(denied.getMessage())
+                            || trigger == TriggerUpdate.SKIP || trigger == TriggerUpdate.OMIT) throw denied;
+                    snapshotsLeft = 0;
+                    continue;
+                }
+                // Redis returns this conflict before making any changes.
                 if (!Long.valueOf(-5L).equals(updated)) break;
-                if (attempt == SubscriptionRepository.MAX_CAS_ATTEMPTS) {
-                    throw new IllegalStateException("subscription changed too frequently to commit retry");
-                }
+            }
+            if (Long.valueOf(2L).equals(updated)) {
+                LOG.warn("Webhook retry committed without updating last_triggered_at: delivery_id={} subscription_id={}",
+                        safe(delivery.getDeliveryId()), safe(delivery.getSubscriptionId()));
+                return true;
             }
             if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
@@ -229,6 +243,25 @@ public class DeliveryRepository {
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()),
                     safe(delivery.getSubscriptionId()), nextRetryAtMillis, e);
             throw new IllegalStateException("Failed to persist owned webhook retry", e);
+        }
+    }
+
+    private record TriggerUpdate(String mode, String current, String replacement) {
+        static final TriggerUpdate SKIP = new TriggerUpdate("skip", "", "");
+        static final TriggerUpdate OMIT = new TriggerUpdate("omit", "", "");
+    }
+
+    private TriggerUpdate readTriggerUpdate(String key, Instant dispatchedAt) {
+        // Return the read connection before the fenced commit, even when the read connection failed.
+        try (Jedis jedis = jedisPool.getResource()) {
+            String current = jedis.get(key);
+            if (current == null) return new TriggerUpdate("absent", "", "");
+            var snapshot = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(current);
+            if (!(snapshot instanceof ObjectNode subscription)) return TriggerUpdate.OMIT;
+            SubscriptionRepository.putLatestTimestamp(objectMapper, subscription, "last_triggered_at", dispatchedAt);
+            return new TriggerUpdate("present", current, objectMapper.writeValueAsString(subscription));
+        } catch (JsonProcessingException | JedisException unavailable) {
+            return TriggerUpdate.OMIT;
         }
     }
 

@@ -7,6 +7,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.With;
 
 import java.time.Instant;
 import java.util.Map;
@@ -67,6 +68,7 @@ public class Event {
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonProperty("trace_id")
+    @With
     private String traceId;
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

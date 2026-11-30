@@ -44,6 +44,7 @@ public class CyclesMetrics {
     public static final String DELIVERY_ATTEMPTS = "cycles.webhook.delivery.attempts";
     public static final String DELIVERY_SUCCESS = "cycles.webhook.delivery.success";
     public static final String DELIVERY_FAILED = "cycles.webhook.delivery.failed";
+    public static final String DELIVERY_RETARGETED_RESULT = "cycles.webhook.delivery.retargeted.result";
     public static final String DELIVERY_RETRIED = "cycles.webhook.delivery.retried";
     public static final String DELIVERY_STALE = "cycles.webhook.delivery.stale";
     public static final String DELIVERY_DEAD_LETTERED = "cycles.webhook.delivery.dead_lettered";
@@ -119,6 +120,11 @@ public class CyclesMetrics {
             // upstream failures (event_not_found, etc.) have no meaningful latency.
             recordLatency(tenant, eventType, OUTCOME_FAILURE, latencyMs);
         }
+    }
+
+    public void recordRetargetedResult(String tenant, String eventType, int statusCode) {
+        registry.counter(DELIVERY_RETARGETED_RESULT, tags(tenant,
+                "event_type", eventType, "status_code_family", statusFamily(statusCode))).increment();
     }
 
     public void recordDeliveryRetried(String tenant, String eventType) {

@@ -13,6 +13,9 @@ import io.runcycles.events.transport.TransportResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -405,11 +408,15 @@ class WebhookTransportTest {
                 .matches("^00-0123456789abcdef0123456789abcdef-[0-9a-f]{16}-01$");
     }
 
-    @Test
-    void deliver_withoutTraceId_mintsFreshHeader() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"00000000000000000000000000000000", "invalid"})
+    void deliver_withUnusableTraceId_mintsMatchingHeadersAndBody(String sourceId) {
         ConcurrentHashMap<String, String> captured = new ConcurrentHashMap<>();
 
         server.createContext("/mint", exchange -> {
+            captured.put("body", new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            captured.put("signature", exchange.getRequestHeaders().getFirst("X-Cycles-Signature"));
             captured.put("X-Cycles-Trace-Id", exchange.getRequestHeaders().getFirst("X-Cycles-Trace-Id"));
             captured.put("traceparent", exchange.getRequestHeaders().getFirst("traceparent"));
             exchange.sendResponseHeaders(200, 2);
@@ -418,12 +425,18 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/mint"), null, null);
+        Event event = testEvent().withTraceId(sourceId);
+        var delivery = Delivery.builder().traceparentInboundValid(true).traceFlags("00").build();
+        assertThat(transport.deliver(event, testSubscription("/mint"), "test-secret", delivery).isSuccess()).isTrue();
+        assertThat(event.getTraceId()).isEqualTo(sourceId);
 
         assertThat(captured.get("X-Cycles-Trace-Id")).matches("^[0-9a-f]{32}$");
         assertThat(captured.get("traceparent")).matches("^00-[0-9a-f]{32}-[0-9a-f]{16}-01$");
         // And the trace-id inside the traceparent matches the header
         String hdr = captured.get("X-Cycles-Trace-Id");
+        assertThat(hdr).isNotEqualTo("00000000000000000000000000000000");
+        assertThat(captured.get("body")).contains("\"trace_id\":\"" + hdr + "\"");
+        assertThat(captured.get("signature")).isEqualTo(payloadSigner.sign(captured.get("body"), "test-secret"));
         assertThat(captured.get("traceparent")).startsWith("00-" + hdr + "-");
     }
 

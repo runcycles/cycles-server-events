@@ -14,6 +14,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisAccessControlException;
 
 import java.time.Instant;
 
@@ -308,12 +309,66 @@ class DeliveryRepositoryTest {
     @Test
     void dispatchedRetryRecomputesTimestampAgainstConcurrentSubscriptionEdits() throws Exception {
         var row = Delivery.builder().deliveryId("del").subscriptionId("shared").status(DeliveryStatus.RETRYING).build();
-        String adminEdit = "{\"status\":\"PAUSED\",\"last_triggered_at\":\"2099-01-01T00:00:00Z\"}";
+        String adminEdit = "{\"status\":\"PAUSED\",\"last_triggered_at\":\"" + Instant.now().plusSeconds(30) + "\"}";
         when(jedis.get("webhook:shared")).thenReturn(null, adminEdit);
         when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-5L, 1L);
         assertThat(repository.updateOwnedAndScheduleRetry(row, new ClaimedDelivery("del", "owner"), 100, true)).isTrue();
         verify(jedis).eval(anyString(), anyList(), eq(java.util.List.of(objectMapper.writeValueAsString(row),
                 "del", "owner", "100", "sent", "ADMISSION", "present", adminEdit, adminEdit, "")));
+    }
+
+    @Test
+    void twoSnapshotConflictsCommitOnlyTheRetryWithoutOpeningAnotherSnapshot() {
+        var row = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING).build();
+        var claim = new ClaimedDelivery("del", "owner", DeliveryQueueRepository.Stage.SEND, "sub");
+        when(jedis.get("webhook:sub")).thenReturn("{}");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-5L, -5L, 2L);
+
+        assertThat(repository.updateOwnedAndScheduleRetry(row, claim, 100, true)).isTrue();
+        verify(jedis, times(2)).get("webhook:sub");
+        verify(jedis).eval(anyString(), argThat((java.util.List<String> keys) -> keys.getLast().equals("delivery:del")),
+                argThat((java.util.List<String> args) -> args.get(6).equals("omit") && args.getLast().equals("sub")));
+    }
+
+    @Test
+    void keyPermissionFallbackPropagatesARejectionOfTheRequiredDeliveryKeys() {
+        var row = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING).build();
+        var claim = new ClaimedDelivery("del", "owner");
+        var denied = new JedisAccessControlException("NOPERM No permissions to access a key");
+        when(jedis.get("webhook:sub")).thenReturn("{}");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenThrow(denied);
+
+        assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(row, claim, 100, true)).hasCause(denied);
+        verify(jedis, times(2)).eval(anyString(), anyList(), anyList());
+        verify(jedis).get("webhook:sub");
+    }
+
+    @Test
+    void commandPermissionFailureDuringTheScriptIsNeverReplayed() {
+        var row = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING).build();
+        var denied = new JedisAccessControlException("NOPERM this user has no permissions to run a command");
+        when(jedis.get("webhook:sub")).thenReturn("[]");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenThrow(denied);
+
+        assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(row, new ClaimedDelivery("del", "owner"), 100, true))
+                .hasCause(denied);
+        verify(jedis).eval(anyString(), anyList(), anyList());
+    }
+
+    @Test
+    void failedSnapshotReadStillChecksTheDeliveryTargetOnTheWriteConnection() {
+        var row = Delivery.builder().deliveryId("del").subscriptionId("old").status(DeliveryStatus.RETRYING).build();
+        var claim = new ClaimedDelivery("del", "owner", DeliveryQueueRepository.Stage.SEND, "old");
+        var readConnection = mock(Jedis.class);
+        when(jedisPool.getResource()).thenReturn(readConnection, jedis);
+        when(readConnection.get("webhook:old"))
+                .thenThrow(new redis.clients.jedis.exceptions.JedisConnectionException("read lost"));
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-6L);
+        assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(row, claim, 100, true))
+                .isInstanceOf(DeliveryQueueRepository.DeliveryTargetChangedException.class);
+        verify(readConnection).close();
+        verify(jedis).eval(anyString(), anyList(), argThat((java.util.List<String> args) ->
+                args.get(6).equals("omit") && args.getLast().equals("old")));
     }
 
     @Test

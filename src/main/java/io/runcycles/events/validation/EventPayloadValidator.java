@@ -4,6 +4,7 @@ import io.runcycles.events.metrics.CyclesMetrics;
 import io.runcycles.events.model.Event;
 import io.runcycles.events.model.EventCategory;
 import io.runcycles.events.model.EventType;
+import io.runcycles.events.transport.webhook.TraceContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -11,7 +12,6 @@ import org.springframework.stereotype.Component;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * Non-fatal event-payload shape validator.
@@ -84,9 +84,6 @@ public class EventPayloadValidator {
             "CREDIT", "DEBIT", "RESET", "RESET_SPENT", "REPAY_DEBT",
             "STATUS_CHANGE", "CREATE", "UPDATE");
 
-    /** Per spec Event.trace_id pattern (yaml line 1546). */
-    private static final Pattern TRACE_ID_PATTERN = Pattern.compile("^[0-9a-f]{32}$");
-
     private final CyclesMetrics metrics;
 
     public EventPayloadValidator(CyclesMetrics metrics) {
@@ -143,9 +140,9 @@ public class EventPayloadValidator {
 
         // Rule 6: trace_id format (optional field; only warn if present and malformed)
         String traceId = event.getTraceId();
-        if (traceId != null && !TRACE_ID_PATTERN.matcher(traceId).matches()) {
+        if (traceId != null && !TraceContext.isValidTraceId(traceId)) {
             warn(event, eventIdForLog, eventType, RULE_TRACE_ID_SHAPE,
-                    "trace_id does not match ^[0-9a-f]{32}$");
+                    "trace_id must be a nonzero 32-character lowercase hexadecimal ID");
         }
 
         // Rule 4 + 5: BUDGET-category data shape

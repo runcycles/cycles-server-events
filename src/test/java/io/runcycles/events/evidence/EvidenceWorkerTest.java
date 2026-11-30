@@ -143,6 +143,22 @@ class EvidenceWorkerTest {
     }
 
     @Test
+    void ambiguousSourceDocumentsAreDeadLetteredBeforeSigning() {
+        String valid = sourceRecord("reserve", "ALLOW");
+        for (String ambiguous : java.util.List.of(valid + " {}", "{\"issued_at_ms\":1," + valid.stripLeading().substring(1))) {
+            var sink = new CapturingSink();
+            var consumer = mock(EvidenceQueueConsumer.class);
+            when(consumer.claim(1)).thenReturn(claimed(ambiguous));
+            when(consumer.deadLetterAndAck(claimed(ambiguous))).thenReturn(true);
+
+            worker(consumer, sink).processNext();
+
+            assertThat(sink.count).isZero();
+            verify(consumer).deadLetterAndAck(claimed(ambiguous));
+        }
+    }
+
+    @Test
     void deadLettersRecordWithMissingPayloadRatherThanSigningGarbage() {
         CapturingSink sink = new CapturingSink();
         EvidenceQueueConsumer consumer = mock(EvidenceQueueConsumer.class);

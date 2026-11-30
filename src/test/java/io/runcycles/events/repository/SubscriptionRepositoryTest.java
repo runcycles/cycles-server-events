@@ -427,6 +427,24 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
+    void farFutureHealthTimestampsRecoverWhileRecentOutOfOrderWritesRemainMonotonic() {
+        var row = objectMapper.createObjectNode();
+        Instant now = Instant.now();
+        Instant earlier = now.minusSeconds(3600);
+        for (String field : List.of("last_triggered_at", "last_success_at", "last_failure_at")) {
+            row.put(field, "9999-01-01T00:00:00Z");
+            SubscriptionRepository.putLatestTimestamp(objectMapper, row, field, now);
+            assertThat(row.get(field).textValue()).isEqualTo(now.toString());
+            SubscriptionRepository.putLatestTimestamp(objectMapper, row, field, earlier);
+            assertThat(row.get(field).textValue()).isEqualTo(now.toString());
+            Instant slightSkew = now.plusSeconds(30);
+            row.put(field, slightSkew.toString());
+            SubscriptionRepository.putLatestTimestamp(objectMapper, row, field, now);
+            assertThat(row.get(field).textValue()).isEqualTo(slightSkew.toString());
+        }
+    }
+
+    @Test
     void successRetriesAgainstTheLatestSubscriptionTimestamps() throws Exception {
         var success = successfulDelivery();
         Instant occurredAt = Instant.parse("2026-07-15T12:00:00Z");
