@@ -132,6 +132,19 @@ public class SubscriptionRepository {
             int defaultDisableAfter,
             DispatcherEventTask disableEventTask,
             DispatcherEventTask deliveryFailedEventTask) {
+        return finalizeDeliveryFailure(subscriptionId, claim, failedDelivery, occurredAt, defaultDisableAfter,
+                disableEventTask, deliveryFailedEventTask, true);
+    }
+
+    public TerminalFailureUpdate finalizeDeliveryFailure(
+            String subscriptionId,
+            ClaimedDelivery claim,
+            Delivery failedDelivery,
+            Instant occurredAt,
+            int defaultDisableAfter,
+            DispatcherEventTask disableEventTask,
+            DispatcherEventTask deliveryFailedEventTask,
+            boolean dispatched) {
         if (subscriptionId == null || subscriptionId.isBlank() || failedDelivery == null
                 || failedDelivery.getDeliveryId() == null || failedDelivery.getDeliveryId().isBlank()
                 || failedDelivery.getStatus() != DeliveryStatus.FAILED
@@ -174,7 +187,7 @@ public class SubscriptionRepository {
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
                     disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
-                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    if (dispatched) putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
                     putLatestTimestamp(objectMapper, sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());

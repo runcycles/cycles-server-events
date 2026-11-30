@@ -42,7 +42,7 @@ class DeliveryQueueRepositoryTest {
         var ingress = new ClaimedDelivery("del", "owner");
         repository.enqueueForSend(ingress, null);
         repository.enqueueForSend(ingress, "tenant");
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn("del", null, 1L, 1L);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(List.of("del", "sub"), null, 1L, 1L);
         var send = repository.claimReady();
         assertThat(send.stage()).isEqualTo(DeliveryQueueRepository.Stage.SEND);
         assertThat(send.processingKey()).isEqualTo("dispatch:sending");
@@ -212,7 +212,7 @@ class DeliveryQueueRepositoryTest {
         verify(jedis, times(2)).eval(anyString(),
                 eq(List.of("dispatch:failed", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:processing:claim_owner",
-                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions")),
+                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions", "dispatch:sending:claim_owner", "dispatch:sending:claimed_at")),
                 eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record", "", "ADMISSION")));
     }
 

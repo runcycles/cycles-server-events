@@ -110,6 +110,159 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
+    private void admit(DeliveryQueueRepository queue, Jedis jedis, String id, String sub, String tenant) {
+        jedis.set("delivery:" + id, "{\"subscription_id\":\"" + sub + "\"}");
+        jedis.lpush("dispatch:pending", id);
+        queue.enqueueForSend(queue.claimPending(1), tenant);
+    }
+
+    @Test
+    void corruptAdmissionAfterPartialHandoffQuarantinesOnceAndReleasesBothLanes() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            jedis.set("delivery:a", "{\"subscription_id\":\"shared\"}");
+            jedis.lpush("dispatch:pending", "a");
+            var admission = queue.claimPending(1);
+            jedis.set("dispatch:send:ready", "invalid");
+            assertThatThrownBy(() -> queue.enqueueForSend(admission, "one")).isInstanceOf(JedisDataException.class);
+            assertThat(queue.returnAdmissionToFront(admission)).isTrue();
+            jedis.del("dispatch:send:ready");
+            jedis.set("delivery:a", "{invalid");
+            assertThat(queue.deadLetterCorruptOwned(queue.claimPending(1), 100)).isTrue();
+            admit(queue, jedis, "b", "shared", "one");
+            admit(queue, jedis, "c", "shared", "two");
+            assertThat(jedis.llen("dispatch:failed")).isOne();
+            for (String id : List.of("b", "c")) {
+                var next = queue.claimReady();
+                assertThat(next.deliveryId()).isEqualTo(id);
+                assertThat(queue.ack(next)).isTrue();
+            }
+            assertThat(queue.claimReady()).isNull();
+            assertThat(jedis.exists(DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
+        }
+    }
+
+    @Test
+    void corruptDuplicateAdmissionLeavesPublishedAndInFlightSendsResponsibleForQuarantine() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            admit(queue, jedis, "a", "shared", "one");
+            jedis.set("delivery:a", "{invalid");
+            jedis.lpush("dispatch:pending", "a");
+            assertThat(queue.deadLetterCorruptOwned(queue.claimPending(1), 100)).isFalse();
+            var send = queue.claimReady();
+            jedis.lpush("dispatch:pending", "a");
+            assertThat(queue.deadLetterCorruptOwned(queue.claimPending(1), 101)).isFalse();
+            assertThat(queue.deadLetterCorruptOwned(send, 102)).isTrue();
+            assertThat(queue.deadLetterCorruptOwned(send, 103)).isFalse();
+            assertThat(jedis.llen("dispatch:failed")).isOne();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+        }
+    }
+
+    @Test
+    void damagedSubscriptionFifoAllowsHealthyClaimsAndAdmissionsThenDrainsBothSegmentsInOrder() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (boolean wrongType : List.of(false, true)) {
+                String fifo = "dispatch:send:order:subscription:shared";
+                admit(queue, jedis, "a", "shared", "1");
+                admit(queue, jedis, "b", "shared", "2");
+                jedis.rename(fifo, "backup");
+                if (wrongType) jedis.set(fifo, "repairing");
+                admit(queue, jedis, "c", "shared", "3");
+                admit(queue, jedis, "healthy", "other", "4");
+                var healthy = queue.claimReady();
+                assertThat(healthy.deliveryId()).isEqualTo("healthy");
+                admit(queue, jedis, "tail", "shared", "4");
+                assertThat(queue.ack(healthy)).isTrue();
+                assertThat(queue.claimReady()).isNull();
+                assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+                jedis.rename("backup", fifo);
+                admit(queue, jedis, "d", "shared", "4");
+                assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isPositive();
+                for (String id : List.of("a", "b", "c", "tail", "d")) {
+                    var next = queue.claimReady();
+                    assertThat(next.deliveryId()).isEqualTo(id);
+                    assertThat(queue.claimReady()).isNull();
+                    assertThat(queue.ack(next)).isTrue();
+                }
+                assertThat(jedis.exists(fifo, "dispatch:overflow:" + fifo, DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
+            }
+        }
+    }
+
+    @Test
+    void firstAdmissionToDamagedEmptyFifoResumesWhenKeyIsCleared() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            String fifo = "dispatch:send:order:subscription:new";
+            jedis.set(fifo, "invalid");
+            admit(queue, jedis, "a", "new", "1");
+            assertThat(queue.claimReady()).isNull();
+            jedis.del(fifo);
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isOne();
+            var head = queue.claimReady();
+            assertThat(head.deliveryId()).isEqualTo("a");
+            assertThat(queue.ack(head)).isTrue();
+        }
+    }
+
+    @Test
+    void changedTargetMustAcquireItsNewReservationAndOnlyCurrentOwnerCanRequeue() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            admit(queue, jedis, "moving", "old", "1");
+            admit(queue, jedis, "busy", "new", "2");
+            var moving = queue.claimReady();
+            var busy = queue.claimReady();
+            assertThat(moving.subscriptionId()).isEqualTo("old");
+            assertThat(busy.subscriptionId()).isEqualTo("new");
+            jedis.set("delivery:moving", "{\"subscription_id\":\"new\"}");
+            queue.requeueChangedTarget(moving);
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.ack(busy)).isTrue();
+            var replacement = queue.claimReady();
+            assertThat(replacement.deliveryId()).isEqualTo("moving");
+            assertThat(replacement.subscriptionId()).isEqualTo("new");
+            queue.requeueChangedTarget(moving);
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.ack(replacement)).isTrue();
+        }
+    }
+
+    @Test
+    void duplicateIngressAndStaleAdmissionRecoveryPreserveOperationalDeferralDeadline() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            admit(queue, jedis, "waiting", "shared", "one");
+            var send = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(send, "one", Delivery.builder().status(DeliveryStatus.PENDING).build())).isFalse();
+            assertThat(queue.deferOwned(send)).isTrue();
+            long due = jedis.zscore("dispatch:retry", "waiting").longValue();
+            for (boolean crash : List.of(false, true)) {
+                jedis.lpush("dispatch:pending", "waiting");
+                var duplicate = queue.claimPending(1);
+                if (crash) {
+                    assertThat(queue.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isZero();
+                    assertThat(jedis.llen("dispatch:pending")).isZero();
+                }
+                assertThat(queue.enqueueForSend(duplicate, "one")).isFalse();
+                jedis.lpush(DeliveryQueueRepository.READY_KEY, "waiting");
+                jedis.sadd(DeliveryQueueRepository.READY_KEY + ":members", "waiting");
+                assertThat(queue.claimReady()).isNull();
+                assertThat(jedis.zscore("dispatch:sending:claimed_at", "waiting")).isNull();
+                assertThat(queue.popRetryReady(due - 1, 10)).isEmpty();
+                assertThat(jedis.zscore("dispatch:retry", "waiting")).isEqualTo((double) due);
+            }
+            assertThat(queue.popRetryReady(due, 10)).containsExactly("waiting");
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "one")).isTrue();
+            assertThat(queue.ack(queue.claimReady())).isTrue();
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
     @Test
     void failedSendClaimRetainsOneReadyCopyThroughRepairAndRecovery() {
         var queue = new DeliveryQueueRepository(pool);
@@ -456,7 +609,7 @@ class RedisAtomicityIntegrationTest {
             jedis.set("webhook:shared", """
                     {"tenant_id":"__system__","status":"ACTIVE","disable_after_failures":1}
                     """);
-            for (int millis : List.of(100, 60, 120, 110)) {
+            for (int millis : List.of(100, 60, 120, 110, 130)) {
                 String id = "shared-" + millis;
                 var delivery = Delivery.builder().deliveryId(id).subscriptionId("shared")
                         .eventId("event-" + millis).status(DeliveryStatus.PENDING).build();
@@ -472,19 +625,19 @@ class RedisAtomicityIntegrationTest {
                     delivery.setStatus(DeliveryStatus.FAILED);
                     var result = subscriptions.finalizeDeliveryFailure("shared", claim, delivery, at, 1,
                             DispatcherEventTask.create("disable-" + id, new Event()),
-                            DispatcherEventTask.create("failure-" + id, new Event()));
+                            DispatcherEventTask.create("failure-" + id, new Event()), millis != 130);
                     assertThat(result.applied()).isTrue();
                     assertThat(result.disabledNow()).isEqualTo(millis == 110);
                 }
                 assertThat(queue.ack(claim)).isTrue();
                 var row = mapper.readTree(jedis.get("webhook:shared"));
-                int expectedFailures = switch (millis) { case 60 -> 0; case 110 -> 2; default -> 1; };
+                int expectedFailures = switch (millis) { case 60 -> 0; case 110 -> 2; case 130 -> 3; default -> 1; };
                 assertThat(row.path("consecutive_failures").intValue()).isEqualTo(expectedFailures);
-                assertThat(row.path("status").textValue()).isEqualTo(millis == 110 ? "DISABLED" : "ACTIVE");
+                assertThat(row.path("status").textValue()).isEqualTo(expectedFailures >= 2 ? "DISABLED" : "ACTIVE");
             }
             var row = mapper.readTree(jedis.get("webhook:shared"));
             assertThat(row.path("last_triggered_at").textValue()).isEqualTo(base.plusMillis(120).toString());
-            assertThat(row.path("last_failure_at").textValue()).isEqualTo(base.plusMillis(120).toString());
+            assertThat(row.path("last_failure_at").textValue()).isEqualTo(base.plusMillis(130).toString());
             assertThat(row.path("last_success_at").textValue()).isEqualTo(base.plusMillis(60).toString());
         }
     }
@@ -1399,18 +1552,18 @@ class RedisAtomicityIntegrationTest {
             // Even if the scheduler sees this retry as due, the live claim owns it.
             assertThat(queue.popRetryReady(due, 1)).isEmpty();
             // The worker dies here. Recovery must preserve both the retry and one wakeup.
-            assertThat(queue.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isOne();
-            assertThat(queue.popRetryReady(due, 1)).isEmpty();
-            var recovered = queue.claimPending(1);
-            assertThat(recovered.deliveryId()).isEqualTo(id);
-            assertThat(queue.scheduleRetryOwned(recovered, due)).isTrue();
-            assertThat(queue.ack(recovered, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(queue.recoverStaleProcessing(System.currentTimeMillis() + 1000, 100)).isZero();
+            assertThat(queue.popRetryReady(due - 1, 1)).isEmpty();
+            assertThat(queue.ack(retry)).isFalse();
             assertThat(jedis.zscore("dispatch:retry", id)).isEqualTo((double) due);
             var next = queue.claimPending(1);
             assertThat(next.deliveryId()).isEqualTo("waiting-follower");
             assertThat(queue.ack(next)).isTrue();
             assertThat(jedis.exists("dispatch:ordering:tenant:" + tenant)).isFalse();
-            jedis.zrem("dispatch:retry", id);
+            assertThat(queue.popRetryReady(due, 1)).containsExactly(id);
+            var recovered = queue.claimPending(1);
+            assertThat(recovered.deliveryId()).isEqualTo(id);
+            assertThat(queue.ack(recovered)).isTrue();
         }
     }
 

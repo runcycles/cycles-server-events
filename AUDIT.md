@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Dispatch during queue repair
+
+A corrupt delivery whose handoff stopped before publication can be quarantined by the admission worker. Published deliveries and followers keep their place and are quarantined by their send worker. A missing or mistyped subscription FIFO parks only the affected work. New arrivals for that subscription append to a second Redis list. Once the restored list drains, Redis renames the second list into place, preserving admission order without scanning either list.
+
+Send claims carry the reserved subscription ID. If the handler reads a different subscription from the delivery, it returns the claim to the queue for a fresh reservation before transport. Duplicate admissions, replayed ready entries and stale admission recovery preserve the deadline of a scheduled retry. Terminal DNS failures still count toward subscription health and emit the failure event. Only a dispatched request advances `last_triggered_at`.
+
+Standalone Maven verification passed all 580 tests. The Docker-backed profile passed all 645 tests with 97.80% line coverage and 96.13% branch coverage. In a two-worker run at 20 deliveries/s across 16 tenants, all 320 measured requests arrived once, in tenant order, and succeeded on the first attempt. Healthy-tenant p95 from enqueue to receipt was 11.6 ms with fast receivers and 10.9 ms with one receiver delaying responses by 500 ms.
+
 ## 2026-11-29 — Cross-tenant replay order and retry accounting
 
 Admission records each delivery in subscription order before tenant scheduling. A deferred first attempt retains its position and resumes without waiting behind its own successors. A Redis-backed HTTP test replays five events for three tenants to one system subscription, defers the first send until its signing secret is available, and verifies receiver order. An additional local Redis run completed 700 deliveries across 20 tenants and 13 subscriptions in order for each tenant and subscription.

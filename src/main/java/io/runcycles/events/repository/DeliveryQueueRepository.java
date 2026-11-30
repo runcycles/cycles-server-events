@@ -61,9 +61,25 @@ public class DeliveryQueueRepository {
             end
             """;
 
+    private static final String ORDER_AVAILABLE_LUA = """
+            local function order_available(index, fifo)
+              if not fifo then return true end
+              local kind = redis.call('TYPE', fifo).ok
+              if kind == 'list' then return true end
+              -- The private key had the wrong type before its first admission.
+              if kind == 'none' and redis.call('HGET', index, fifo) == 'overflow-only'
+                 and redis.call('TYPE', 'dispatch:overflow:' .. fifo).ok == 'list' then
+                redis.call('RENAME', 'dispatch:overflow:' .. fifo, fifo)
+                redis.call('HSET', index, fifo, '1')
+                return true
+              end
+              return false
+            end
+            """;
+
     // Only the first eligible tenant head for a subscription enters ready. Other tenant heads
     // wait in FIFO order until completion transfers the reservation to the next one.
-    private static final String SUBSCRIPTION_QUEUE_LUA = READY_QUEUE_LUA + """
+    private static final String SUBSCRIPTION_QUEUE_LUA = READY_QUEUE_LUA + ORDER_AVAILABLE_LUA + """
             -- A nonempty binding hash has a separate lifetime marker. Its temporary
             -- removal must not look like an idle system, even if the delivery expired.
             local function verify_index(index)
@@ -76,7 +92,7 @@ public class DeliveryQueueRepository {
               if redis.call('TYPE', key).ok ~= 'string' then return nil end
               local ok, row = pcall(cjson.decode, redis.call('GET', key))
               if ok and type(row) == 'table' and type(row.subscription_id) == 'string' then
-                return 'subscription:' .. row.subscription_id
+                return 'subscription:' .. row.subscription_id, row.subscription_id
               end
             end
             local function wait_key(sub)
@@ -113,29 +129,37 @@ public class DeliveryQueueRepository {
               local sub = delivery_subscription(id)
               if not sub then return end
               local fifo = 'dispatch:send:order:' .. sub
-              local tail = redis.call('LINDEX', fifo, -1)
-              if not tail and redis.call('HEXISTS', index, fifo) == 1 then
-                error('Subscription admission FIFO is unavailable')
+              -- New admissions wait behind the unavailable segment without recreating its key.
+              local overflow = 'dispatch:overflow:' .. fifo
+              local kind = redis.call('TYPE', fifo).ok
+              local tail_queue = fifo
+              local marker = redis.call('HGET', index, fifo)
+              if redis.call('EXISTS', overflow) == 1 or (kind ~= 'list'
+                 and (kind ~= 'none' or marker)) then
+                tail_queue = overflow
+                marker = marker or 'overflow-only'
               end
-              if tail ~= id then redis.call('RPUSH', fifo, id) end
-              redis.call('HSET', index, fifo, '1', 'order:' .. id, fifo)
+              if redis.call('LINDEX', tail_queue, -1) ~= id then redis.call('RPUSH', tail_queue, id) end
+              redis.call('HSET', index, fifo, marker or '1', 'order:' .. id, fifo)
               redis.call('SET', index .. ':in-use', '1', 'NX')
             end
             local function in_turn(index, id)
               local fifo = redis.call('HGET', index, 'order:' .. id)
               if not fifo then return true end
-              local head = redis.call('LINDEX', fifo, 0)
-              if not head then error('Subscription admission FIFO is unavailable') end
-              return head == id
+              if not order_available(index, fifo) then return nil end
+              return redis.call('LINDEX', fifo, 0) == id
             end
             local function next_in_order(index, id)
               local fifo = redis.call('HGET', index, 'order:' .. id)
               if not fifo then return end
               if redis.call('LINDEX', fifo, 0) ~= id then error('Cannot resolve subscription FIFO head') end
-              return fifo, redis.call('LINDEX', fifo, 1)
+              local successor = redis.call('LINDEX', fifo, 1)
+              if successor then return fifo, successor end
+              local overflow = 'dispatch:overflow:' .. fifo
+              return fifo, redis.call('LINDEX', overflow, 0), overflow
             end
             local function advance_order(index, ready, members, id)
-              local fifo, next_id = next_in_order(index, id)
+              local fifo, next_id, overflow = next_in_order(index, id)
               if not fifo then return end
               if next_id then
                 local lane = redis.call('HGET', members, next_id)
@@ -144,15 +168,24 @@ public class DeliveryQueueRepository {
                 end
               end
               redis.call('LPOP', fifo)
-              if not next_id then redis.call('HDEL', index, fifo) end
+              if not next_id then redis.call('HDEL', index, fifo)
+              elseif overflow then redis.call('RENAME', overflow, fifo) end
               redis.call('HDEL', index, 'order:' .. id, 'resume:' .. id)
               if redis.call('HLEN', index) == 0 then redis.call('DEL', index .. ':in-use') end
             end
             local function offer(index, ready, id)
-              if not in_turn(index, id) then return 0 end
+              local eligible = in_turn(index, id)
+              if eligible == nil then return publish_ready(ready, id) end
+              if not eligible then return 0 end
               local sub = redis.call('HGET', index, 'delivery:' .. id) or delivery_subscription(id)
               if not reserve(index, sub, id) then return 0 end
               return publish_ready(ready, id)
+            end
+            local function restore_lane(index, ready, lane, id)
+              if not redis.call('LPOS', lane, id) then redis.call('RPUSH', lane, id) end
+              if redis.call('LINDEX', lane, 0) == id and redis.call('SISMEMBER', ready .. ':members', id) == 0
+                 and not redis.call('LPOS', ready, id) then return offer(index, ready, id) end
+              return 0
             end
             local function release(index, ready, sub, id)
               if not sub then return end
@@ -194,7 +227,6 @@ public class DeliveryQueueRepository {
               local successor = redis.call('LINDEX', lane, 1)
               if sub and redis.call('LLEN', wait_key(sub)) > 0 then redis.call('LLEN', ready) end
               if successor then
-                in_turn(subscriptions, successor)
                 redis.call('LLEN', ready)
                 local next_sub = redis.call('HGET', subscriptions, 'delivery:' .. successor)
                                   or delivery_subscription(successor)
@@ -313,9 +345,35 @@ public class DeliveryQueueRepository {
             redis.call('LLEN', KEYS[1])
             redis.call('ZSCORE', KEYS[3], ARGV[1])
             redis.call('ZSCORE', KEYS[8], ARGV[1])
-            if ARGV[7] ~= 'SEND' and not redis.call('HGET', KEYS[9], ARGV[1]) then
+            if ARGV[7] ~= 'SEND' then
               verify_index(KEYS[11])
-              advance_order(KEYS[11], KEYS[10], KEYS[9], ARGV[1])
+              local id = ARGV[1]
+              local admitted = redis.call('HGET', KEYS[9], id)
+              local owned = redis.call('HEXISTS', KEYS[12], id) == 1 or redis.call('ZSCORE', KEYS[13], id)
+              local eligible = not owned and in_turn(KEYS[11], id)
+              local binding = redis.call('HGET', KEYS[11], 'delivery:' .. id)
+              if eligible and not admitted then
+                advance_order(KEYS[11], KEYS[10], KEYS[9], id)
+              elseif eligible and admitted and redis.call('LINDEX', admitted, 0) == id
+                     and (not binding or redis.call('HGET', KEYS[11], binding) == id)
+                     and redis.call('SISMEMBER', KEYS[10] .. ':members', id) == 0
+                     and not redis.call('LPOS', KEYS[10], id) then
+                -- Publication failed after registering this head. Finish it here.
+                lane, successor = prepare_finish('SEND', KEYS[9], KEYS[10], id, KEYS[11])
+              else
+                -- An existing send or a queued follower owns quarantine in FIFO order.
+                if not owned and not redis.call('ZSCORE', KEYS[8], id) then
+                  if not admitted then
+                    admitted = 'dispatch:send:resume:' .. id
+                    redis.call('HSET', KEYS[9], id, admitted)
+                  end
+                  restore_lane(KEYS[11], KEYS[10], admitted, id)
+                end
+                redis.call('LREM', KEYS[2], 1, id)
+                redis.call('HDEL', KEYS[4], id)
+                redis.call('ZREM', KEYS[3], id)
+                return 0
+              end
             end
             advance_head(KEYS[6], KEYS[7], ARGV[1])
             redis.call('LPUSH', KEYS[1], dead_letter)
@@ -353,9 +411,9 @@ public class DeliveryQueueRepository {
                 redis.call('ZADD', KEYS[2], ARGV[2], id)
                 if not owner then redis.call('HSET', KEYS[4], id, '__orphan__') end
               elseif tonumber(claimed_at) <= tonumber(ARGV[3]) then
-                redis.call('ZADD', KEYS[5], claimed_at, id)
-                -- The recovered delivery restores a future deadline from its row.
-                redis.call('ZREM', KEYS[6], id)
+                -- A scheduled delivery already has a durable next owner. Preserve
+                -- its deadline, including for PENDING rows deferred before HTTP.
+                if not redis.call('ZSCORE', KEYS[6], id) then redis.call('ZADD', KEYS[5], claimed_at, id) end
                 redis.call('LPOP', KEYS[1])
                 redis.call('ZREM', KEYS[2], id)
                 redis.call('HDEL', KEYS[4], id)
@@ -560,7 +618,8 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(DEAD_LETTER_CORRUPT_OWNED_LUA,
                     List.of(FAILED_KEY, claim.processingKey(), claim.timeKey(), claim.ownerKey(),
-                            "delivery:" + claim.deliveryId(), TENANT_MEMBERS_KEY, PENDING_KEY, RETRY_KEY, SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS),
+                            "delivery:" + claim.deliveryId(), TENANT_MEMBERS_KEY, PENDING_KEY, RETRY_KEY, SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS,
+                            SEND_OWNERS, SEND_TIMES),
                     List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis), Integer.toString(failedMaxLen),
                             corruptEventId == null ? "corrupt_record" : "corrupt_event",
                             corruptEventId == null ? "" : corruptEventId, claim.stage().name()));
@@ -617,15 +676,13 @@ public class DeliveryQueueRepository {
                     local wake = 0
                     -- Only stale recovery can reissue an outstanding send, even if
                     -- the in-flight list or one of its indexes is under repair.
-                    if redis.call('HEXISTS', KEYS[7], id) == 0 and not redis.call('ZSCORE', KEYS[9], id) then
+                    if redis.call('HEXISTS', KEYS[7], id) == 0 and not redis.call('ZSCORE', KEYS[9], id)
+                       and not redis.call('ZSCORE', KEYS[11], id) then
                       local lane = redis.call('HGET', KEYS[4], id)
                       if lane then
                         -- A duplicate admission or a replay after a Lua command failed.
                         -- Complete only the missing steps in the originally selected lane.
-                        if not redis.call('LPOS', lane, id) then redis.call('RPUSH', lane, id) end
-                        if redis.call('LINDEX', lane, 0) == id
-                           and redis.call('SISMEMBER', KEYS[6] .. ':members', id) == 0
-                           and not redis.call('LPOS', KEYS[6], id) then wake = 1 end
+                        wake = restore_lane(KEYS[8], KEYS[6], lane, id)
                       else
                         -- A deferred first attempt already holds its place in both ordering
                         -- FIFOs. Resume it without queuing behind its own blocked successor.
@@ -638,15 +695,15 @@ public class DeliveryQueueRepository {
                         if redis.call('HEXISTS', KEYS[10], id) == 0 then register_order(KEYS[8], id) end
                         redis.call('HSET', KEYS[4], id, lane)
                         redis.call('RPUSH', lane, id)
+                        if wake == 1 then wake = offer(KEYS[8], KEYS[6], id) end
                       end
-                      if wake == 1 then wake = offer(KEYS[8], KEYS[6], id) end
                     end
                     redis.call('RPOP', KEYS[1])
                     redis.call('ZREM', KEYS[2], id)
                     redis.call('HDEL', KEYS[3], id)
                     return wake
                     """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY,
-                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY, SEND_OWNERS, SEND_SUBSCRIPTIONS, SEND_TIMES, TENANT_MEMBERS_KEY),
+                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY, SEND_OWNERS, SEND_SUBSCRIPTIONS, SEND_TIMES, TENANT_MEMBERS_KEY, RETRY_KEY),
                     List.of(claim.deliveryId(), claim.claimToken()));
             return Long.valueOf(1L).equals(ready);
         }
@@ -655,9 +712,9 @@ public class DeliveryQueueRepository {
     public ClaimedDelivery claimReady() {
         String token = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
-            Object id;
+            Object result;
             do {
-                id = jedis.eval(SUBSCRIPTION_QUEUE_LUA + """
+                result = jedis.eval(SUBSCRIPTION_QUEUE_LUA + """
                         local count = math.min(redis.call('LLEN', KEYS[1]), 32)
                         if count == 0 then return nil end
                         verify_index(KEYS[5])
@@ -667,23 +724,29 @@ public class DeliveryQueueRepository {
                         redis.call('LLEN', KEYS[2])
                         for i = 1, count do
                           local id = redis.call('LINDEX', KEYS[1], -1)
-                          if redis.call('HEXISTS', KEYS[4], id) == 0 and not redis.call('ZSCORE', KEYS[3], id) then
+                          if redis.call('HEXISTS', KEYS[4], id) == 0 and not redis.call('ZSCORE', KEYS[3], id)
+                             and not redis.call('ZSCORE', KEYS[7], id) then
                             local lane = redis.call('HGET', KEYS[6], id)
                             if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id then
-                              local sub = delivery_subscription(id)
-                              local previous = redis.call('HGET', KEYS[5], 'delivery:' .. id)
-                              if previous and previous ~= sub then release(KEYS[5], KEYS[1], previous, id) end
-                              local fifo = redis.call('HGET', KEYS[5], 'order:' .. id)
-                              if fifo and in_turn(KEYS[5], id) and (not sub or fifo ~= 'dispatch:send:order:' .. sub) then
-                                advance_order(KEYS[5], KEYS[1], KEYS[6], id)
-                              end
-                              if in_turn(KEYS[5], id) and reserve(KEYS[5], sub, id) then
+                              local eligible = in_turn(KEYS[5], id)
+                              if eligible == nil then
                                 redis.call('ZADD', KEYS[3], ARGV[2], id)
-                                redis.call('HSET', KEYS[4], id, ARGV[1])
-                                redis.call('SREM', ready_members, id)
-                                local claimed = redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
-                                if legacy > 0 then redis.call('DECR', KEYS[1] .. ':legacy-remaining') end
-                                return claimed
+                              elseif eligible then
+                                local sub, subscription_id = delivery_subscription(id)
+                                local previous = redis.call('HGET', KEYS[5], 'delivery:' .. id)
+                                if previous and previous ~= sub then release(KEYS[5], KEYS[1], previous, id) end
+                                local fifo = redis.call('HGET', KEYS[5], 'order:' .. id)
+                                if fifo and (not sub or fifo ~= 'dispatch:send:order:' .. sub) then
+                                  advance_order(KEYS[5], KEYS[1], KEYS[6], id)
+                                end
+                                if reserve(KEYS[5], sub, id) then
+                                  redis.call('ZADD', KEYS[3], ARGV[2], id)
+                                  redis.call('HSET', KEYS[4], id, ARGV[1])
+                                  redis.call('SREM', ready_members, id)
+                                  local claimed = redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
+                                  if legacy > 0 then redis.call('DECR', KEYS[1] .. ':legacy-remaining') end
+                                  return {claimed, subscription_id or false}
+                                end
                               end
                             elseif legacy > 0 or redis.call('SISMEMBER', ready_members, id) == 1
                                or redis.call('HGET', KEYS[5], 'delivery:' .. id) then
@@ -698,17 +761,37 @@ public class DeliveryQueueRepository {
                         end
                         if redis.call('LLEN', KEYS[1]) > 0 then return 0 end
                         return nil
-                        """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS, SEND_SUBSCRIPTIONS, SEND_MEMBERS),
+                        """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS, SEND_SUBSCRIPTIONS, SEND_MEMBERS, RETRY_KEY),
                         List.of(token, Long.toString(System.currentTimeMillis())));
-            } while (Long.valueOf(0L).equals(id));
-            return id == null ? null : new ClaimedDelivery((String) id, token, Stage.SEND);
+            } while (Long.valueOf(0L).equals(result));
+            if (result == null) return null;
+            List<?> binding = (List<?>) result;
+            return new ClaimedDelivery((String) binding.get(0), token, Stage.SEND, (String) binding.get(1));
+        }
+    }
+
+    /** Return a changed target to reservation selection while preserving its tenant position. */
+    public void requeueChangedTarget(ClaimedDelivery claim) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.eval(READY_QUEUE_LUA + """
+                    local id = ARGV[1]
+                    if redis.call('HGET', KEYS[1], id) ~= ARGV[2] then return 0 end
+                    if not redis.call('LPOS', KEYS[2], id) then return 0 end
+                    redis.call('ZSCORE', KEYS[3], id)
+                    publish_ready(KEYS[4], id)
+                    redis.call('LREM', KEYS[2], 1, id)
+                    redis.call('ZREM', KEYS[3], id)
+                    redis.call('HDEL', KEYS[1], id)
+                    return 1
+                    """, List.of(SEND_OWNERS, SENDING_KEY, SEND_TIMES, READY_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken()));
         }
     }
 
     /** Reissue a stale send at the head of its own tenant queue. */
     public long recoverStaleSends(long cutoff) {
         try (Jedis jedis = jedisPool.getResource()) {
-            return (long) jedis.eval(READY_QUEUE_LUA + """
+            return (long) jedis.eval(READY_QUEUE_LUA + ORDER_AVAILABLE_LUA + """
                     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
                     if #ids == 0 then return 0 end
                     redis.call('LLEN', KEYS[1])
@@ -716,7 +799,9 @@ public class DeliveryQueueRepository {
                     local moved = 0
                     for _, id in ipairs(ids) do
                       local lane = redis.call('HGET', KEYS[6], id)
-                      if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id then
+                      local fifo = redis.call('HGET', KEYS[7], 'order:' .. id)
+                      if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id
+                         and order_available(KEYS[7], fifo) then
                         redis.call('ZSCORE', KEYS[5], id)
                         moved = moved + publish_ready(KEYS[4], id)
                         redis.call('ZREM', KEYS[5], id)
@@ -730,7 +815,7 @@ public class DeliveryQueueRepository {
                       end
                     end
                     return moved
-                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS),
+                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS, SEND_SUBSCRIPTIONS),
                     List.of(Long.toString(cutoff), Integer.toString(RECOVERY_SCAN_LIMIT)));
         }
     }
@@ -770,16 +855,16 @@ public class DeliveryQueueRepository {
         }
     }
 
-    public enum TenantPosition { RELEASE, RETAIN, RETRY_COMMITTED }
+    public enum TenantPosition { RELEASE, RETAIN, CLAIM_RESOLVED }
 
     public sealed interface ClaimOutcome permits NoClaim, ClaimedDelivery {}
     public enum NoClaim implements ClaimOutcome { EMPTY, QUARANTINED }
 
     public enum Stage { ADMISSION, SEND }
 
-    public record ClaimedDelivery(String deliveryId, String claimToken, Stage stage) implements ClaimOutcome {
+    public record ClaimedDelivery(String deliveryId, String claimToken, Stage stage, String subscriptionId) implements ClaimOutcome {
         public ClaimedDelivery(String deliveryId, String claimToken) {
-            this(deliveryId, claimToken, Stage.ADMISSION);
+            this(deliveryId, claimToken, Stage.ADMISSION, null);
         }
 
         String ownerKey() { return stage == Stage.SEND ? SEND_OWNERS : PROCESSING_CLAIM_OWNER_KEY; }

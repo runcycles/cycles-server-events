@@ -109,6 +109,12 @@ public class DeliveryHandler {
             return TenantPosition.RELEASE;
         }
 
+        if (claim.stage() == DeliveryQueueRepository.Stage.SEND
+                && !delivery.getSubscriptionId().equals(claim.subscriptionId())) {
+            queueRepository.requeueChangedTarget(claim);
+            return TenantPosition.CLAIM_RESOLVED;
+        }
+
         // Skip stale deliveries (e.g., after prolonged outage)
         Instant attemptedAt = delivery.getAttemptedAt();
         Instant now = Instant.now();
@@ -327,7 +333,7 @@ public class DeliveryHandler {
             try {
                 update = subscriptionRepository.finalizeDeliveryFailure(
                         sub.getSubscriptionId(), claim, delivery, failedAt, defaultDisableAfter,
-                        disableTask, failureTask);
+                        disableTask, failureTask, result.wasDispatched());
             } catch (RuntimeException transactionFailure) {
                 // The Redis transaction did not commit; keep the in-memory object
                 // aligned with the still-recoverable persisted state.
@@ -384,7 +390,7 @@ public class DeliveryHandler {
                 delivery.getNextRetryAt(), result.getLatencyMs(), safe(delivery.getTraceId()), safe(reason));
         // The retry transaction releases dispatched attempts. An unsent head
         // must retain its position when we remove the processing claim.
-        return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.RETRY_COMMITTED : TenantPosition.RETAIN;
+        return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.CLAIM_RESOLVED : TenantPosition.RETAIN;
     }
 
     private void markFailed(ClaimedDelivery claim, Delivery delivery, String errorMessage,
