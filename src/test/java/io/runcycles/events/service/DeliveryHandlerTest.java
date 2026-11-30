@@ -1423,6 +1423,95 @@ class DeliveryHandlerTest {
         verify(deliveryRepository).bindTrace(any(), eq(delivery.getTraceId()));
     }
 
+    @Test
+    void aCorruptSubscriptionFailsTheDeliveryInsteadOfQuarantiningIt() {
+        Delivery delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(subscriptionRepository.findById("sub-1"))
+                .thenThrow(mock(SubscriptionRepository.CorruptSubscriptionException.class));
+
+        assertThat(handler.handle(claimed("del-1"))).isEqualTo(DeliveryQueueRepository.TenantPosition.RELEASE);
+
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        assertThat(delivery.getErrorMessage()).isEqualTo("Subscription record is corrupt");
+        verify(deliveryRepository).updateOwned(delivery, claimed("del-1"));
+        assertThat(counter(CyclesMetrics.DELIVERY_FAILED, "tenant", CyclesMetrics.TAG_UNKNOWN,
+                "event_type", "tenant.created", "reason", DeliveryHandler.REASON_SUBSCRIPTION_CORRUPT)).isEqualTo(1.0);
+        verifyNoInteractions(urlGuard, transport);
+    }
+
+    @Test
+    void aDeterministicFinalizeErrorAfterSendCheckpointsAndQuarantines() {
+        Delivery delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
+        when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
+        var invalid = new IllegalArgumentException("inputs are required");
+        when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any())).thenThrow(invalid);
+
+        assertThatThrownBy(() -> handler.handle(claimed("del-1")))
+                .isInstanceOf(DeliveryRepository.CorruptDeliveryRecordException.class)
+                .hasCause(invalid);
+        // The response is kept, so recovery never sends the webhook again.
+        verify(deliveryRepository).checkpointTerminal(eq(delivery), eq(claimed("del-1")), any());
+    }
+
+    @Test
+    void aDeterministicFinalizeErrorDuringRecoveryQuarantinesWithoutRewritingTheReceipt() {
+        var delivery = pendingDelivery();
+        delivery.setStatus(DeliveryStatus.SUCCESS);
+        delivery.setCompletedAt(Instant.now());
+        delivery.setTerminalHealth(new Delivery.TerminalHealth("sub-1", "t-1", Instant.EPOCH, 0, null, null, false));
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any()))
+                .thenThrow(new IllegalArgumentException("inputs are required"));
+
+        assertThatThrownBy(() -> handler.handle(claimed("del-1")))
+                .isInstanceOf(DeliveryRepository.CorruptDeliveryRecordException.class);
+        verify(deliveryRepository, never()).checkpointTerminal(any(), any(), any());
+    }
+
+    @Test
+    void aRetargetSeenWhileCheckpointingTheResultReadmitsTheDelivery() {
+        Delivery delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
+        when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
+        var unavailable = new IllegalStateException("redis down");
+        when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any())).thenThrow(unavailable);
+        var retargeted = new DeliveryQueueRepository.DeliveryTargetChangedException();
+        when(deliveryRepository.checkpointTerminal(any(), any(), any())).thenThrow(retargeted);
+        when(queueRepository.requeueChangedTarget(claimed("del-1"))).thenReturn(true);
+
+        assertThat(handler.handle(claimed("del-1"))).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
+
+        verify(queueRepository).requeueChangedTarget(claimed("del-1"));
+        assertThat(retargeted.getSuppressed()).containsExactly(unavailable);
+        assertThat(registry.find(CyclesMetrics.DELIVERY_RETARGETED_RESULT).counters()).isNotEmpty();
+    }
+
+    @Test
+    void aCorruptRowSeenWhileCheckpointingARetryIsQuarantined() {
+        Delivery delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
+        when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
+        var unavailable = new IllegalStateException("retry write failed");
+        when(deliveryRepository.updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean())).thenThrow(unavailable);
+        var corrupt = new DeliveryRepository.CorruptDeliveryRecordException("del-1", "stored delivery status is invalid", null);
+        when(deliveryRepository.checkpointRetry(any(), any(), any())).thenThrow(corrupt);
+
+        assertThatThrownBy(() -> handler.handle(claimed("del-1"))).isSameAs(corrupt);
+        assertThat(corrupt.getSuppressed()).containsExactly(unavailable);
+    }
+
     // --- Last-mile webhook ownership boundary (#209, WEBHOOK SUBSCRIPTION INVARIANT 2) ---
 
     private Event adminOnlyEvent() {

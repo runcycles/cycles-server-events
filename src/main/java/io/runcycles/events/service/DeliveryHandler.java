@@ -47,6 +47,7 @@ public class DeliveryHandler {
     // Failure reason codes for cycles_webhook_delivery_failed_total
     static final String REASON_EVENT_NOT_FOUND = "event_not_found";
     static final String REASON_SUBSCRIPTION_NOT_FOUND = "subscription_not_found";
+    static final String REASON_SUBSCRIPTION_CORRUPT = "subscription_corrupt";
     static final String REASON_SUBSCRIPTION_INACTIVE = "subscription_inactive";
     static final String REASON_HTTP_4XX = "http_4xx";
     static final String REASON_HTTP_5XX = "http_5xx";
@@ -196,7 +197,16 @@ public class DeliveryHandler {
         try {
             sub = subscriptionRepository.findById(delivery.getSubscriptionId());
         } catch (SubscriptionRepository.CorruptSubscriptionException corrupt) {
-            throw new DeliveryRepository.CorruptDeliveryRecordException(deliveryId, "subscription record is corrupt", corrupt);
+            // The delivery row is valid; only its subscription is unreadable. Fail it like a
+            // missing subscription instead of quarantining a healthy delivery record.
+            LOG.warn("Webhook delivery cannot parse subscription: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} trace_id={} error={}",
+                    safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(delivery.getEventType()),
+                    safe(delivery.getSubscriptionId()), safe(event.getTenantId()), safe(effectiveTraceId(delivery, event)),
+                    safe(corrupt.getMessage()));
+            markFailed(claim, delivery, "Subscription record is corrupt",
+                    () -> metrics.recordDeliveryFailure(null, delivery.getEventType(),
+                            REASON_SUBSCRIPTION_CORRUPT, 0));
+            return TenantPosition.RELEASE;
         }
         if (sub == null) {
             LOG.warn("Webhook delivery cannot load subscription: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} trace_id={}",
@@ -341,17 +351,20 @@ public class DeliveryHandler {
         } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
             throw changed;
         } catch (IllegalArgumentException invalid) {
-            throw invalid;
+            // Deterministic: replaying the same inputs fails again. Keep the response so the
+            // webhook is never resent, then quarantine instead of deferring forever.
+            var quarantine = new DeliveryRepository.CorruptDeliveryRecordException(delivery.getDeliveryId(),
+                    "terminal result cannot be finalized: " + invalid.getMessage(), invalid);
+            checkpointBeforeRethrow(quarantine, () -> {
+                if (delivery.getTerminalHealth() == null) deliveryRepository.checkpointTerminal(delivery, claim, health);
+            });
+            throw quarantine;
         } catch (RuntimeException unavailable) {
             // The delivery and receipt share the original TTL and generation/target fence. A retry
             // sees a terminal state even if subscription parsing or optimistic locking keeps failing.
-            if (delivery.getTerminalHealth() == null) {
-                try {
-                    deliveryRepository.checkpointTerminal(delivery, claim, health);
-                } catch (RuntimeException checkpointFailure) {
-                    unavailable.addSuppressed(checkpointFailure);
-                }
-            }
+            checkpointBeforeRethrow(unavailable, () -> {
+                if (delivery.getTerminalHealth() == null) deliveryRepository.checkpointTerminal(delivery, claim, health);
+            });
             throw unavailable;
         }
         if (!applied) {
@@ -431,13 +444,9 @@ public class DeliveryHandler {
         } catch (DeliveryQueueRepository.DeliveryTargetChangedException | DeliveryRepository.CorruptDeliveryRecordException fenced) {
             throw fenced;
         } catch (RuntimeException unavailable) {
-            if (delivery.getRetryCommit() == null) {
-                try {
-                    deliveryRepository.checkpointRetry(delivery, claim, receipt);
-                } catch (RuntimeException checkpointFailure) {
-                    unavailable.addSuppressed(checkpointFailure);
-                }
-            }
+            checkpointBeforeRethrow(unavailable, () -> {
+                if (delivery.getRetryCommit() == null) deliveryRepository.checkpointRetry(delivery, claim, receipt);
+            });
             throw unavailable;
         }
         int statusCode = delivery.getResponseStatus() == null ? 0 : delivery.getResponseStatus();
@@ -450,6 +459,23 @@ public class DeliveryHandler {
                 safe(receipt.tenantId()), statusCode, delivery.getAttempts(), receipt.maxRetries(), delivery.getNextRetryAt(),
                 latency, safe(delivery.getTraceId()), safe(reason));
         return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.CLAIM_RESOLVED : TenantPosition.RETAIN;
+    }
+
+    /**
+     * Write a checkpoint after a failed commit. An availability failure of the checkpoint is
+     * attached to the original error. A fencing signal (retargeted or corrupt row) decides how the
+     * claim is resolved, so it replaces the original error, which is attached to it instead.
+     */
+    private static void checkpointBeforeRethrow(RuntimeException original, Runnable checkpoint) {
+        try {
+            checkpoint.run();
+        } catch (DeliveryQueueRepository.DeliveryTargetChangedException
+                 | DeliveryRepository.CorruptDeliveryRecordException fenced) {
+            fenced.addSuppressed(original);
+            throw fenced;
+        } catch (RuntimeException checkpointFailure) {
+            original.addSuppressed(checkpointFailure);
+        }
     }
 
     private void markFailed(ClaimedDelivery claim, Delivery delivery, String errorMessage,

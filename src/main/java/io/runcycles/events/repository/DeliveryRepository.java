@@ -56,6 +56,14 @@ public class DeliveryRepository {
 
     private static final String UPDATE_OWNED_LUA = CHECK_OWNED_DELIVERY_LUA + WRITE_DELIVERY_LUA + "return 1";
 
+    // A checkpoint follows a failed commit whose reply may simply have been lost. Write it only
+    // while the stored row still holds the pre-send attempt count (ARGV[4]); otherwise the commit
+    // already applied and the receipt would replay it.
+    private static final String CHECKPOINT_OWNED_LUA = CHECK_OWNED_DELIVERY_LUA + """
+            local attempts = tonumber(decoded.attempts) or 0
+            if attempts ~= tonumber(ARGV[4]) then return -8 end
+            """ + WRITE_DELIVERY_LUA + "return 1";
+
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
             DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA
             + "local ok, result = pcall(function()\n" + CHECK_OWNED_DELIVERY_LUA + """
@@ -126,9 +134,17 @@ public class DeliveryRepository {
             if (health != null && !health.matches(delivery)) {
                 throw new CorruptDeliveryRecordException(deliveryId, "terminal checkpoint conflicts with delivery", null, data);
             }
-            if (delivery.getRetryCommit() != null && (delivery.getStatus() != DeliveryStatus.RETRYING || delivery.getNextRetryAt() == null
-                    || !delivery.getSubscriptionId().equals(delivery.getRetryCommit().subscriptionId()))) {
+            var retry = delivery.getRetryCommit();
+            if (retry != null && (delivery.getStatus() != DeliveryStatus.RETRYING || delivery.getNextRetryAt() == null
+                    || retry.subscriptionId() == null || retry.subscriptionId().isBlank())) {
                 throw new CorruptDeliveryRecordException(deliveryId, "retry checkpoint conflicts with delivery", null, data);
+            }
+            if (retry != null && !delivery.getSubscriptionId().equals(retry.subscriptionId())) {
+                // The row was retargeted after the attempt. The receipt belongs to the old target,
+                // so ignore it: the next owned write omits it and normal retarget handling applies.
+                LOG.warn("Ignoring retry checkpoint for a previous webhook target: delivery_id={} receipt_subscription_id={} subscription_id={}",
+                        safe(deliveryId), safe(retry.subscriptionId()), safe(delivery.getSubscriptionId()));
+                delivery.setRetryCommit(null);
             }
             if (health != null || delivery.getRetryCommit() != null) delivery.setCheckpointSnapshot(data);
             return delivery;
@@ -193,25 +209,42 @@ public class DeliveryRepository {
         if (delivery.getStatus() != DeliveryStatus.SUCCESS && delivery.getStatus() != DeliveryStatus.FAILED) {
             throw new IllegalArgumentException("terminal checkpoint requires a finished delivery");
         }
-        return writeOwned(delivery.withTerminalHealth(health), claim);
+        return writeOwned(delivery.withTerminalHealth(health), claim, preSendAttempts(delivery));
     }
 
     public boolean checkpointRetry(Delivery delivery, ClaimedDelivery claim, Delivery.RetryCommit receipt) {
         requireOwnedInputs(delivery, claim);
-        return writeOwned(delivery.withRetryCommit(receipt), claim);
+        return writeOwned(delivery.withRetryCommit(receipt), claim, preSendAttempts(delivery));
+    }
+
+    /** The handler increments attempts before sending, so the stored row holds one fewer. */
+    private static long preSendAttempts(Delivery delivery) {
+        return Math.max(0, (delivery.getAttempts() == null ? 0 : delivery.getAttempts()) - 1);
     }
 
     private boolean writeOwned(Delivery delivery, ClaimedDelivery claim) {
+        return writeOwned(delivery, claim, null);
+    }
+
+    private boolean writeOwned(Delivery delivery, ClaimedDelivery claim, Long expectedStoredAttempts) {
         try (Jedis jedis = jedisPool.getResource()) {
             String json = objectMapper.writeValueAsString(delivery);
             String key = "delivery:" + delivery.getDeliveryId();
-            Object updated = jedis.eval(UPDATE_OWNED_LUA,
-                    java.util.List.of(key, claim.ownerKey()),
-                    java.util.List.of(json, claim.deliveryId(), claim.claimToken(), claim.commitTarget()));
+            Object updated = expectedStoredAttempts == null
+                    ? jedis.eval(UPDATE_OWNED_LUA, List.of(key, claim.ownerKey()),
+                            List.of(json, claim.deliveryId(), claim.claimToken(), claim.commitTarget()))
+                    : jedis.eval(CHECKPOINT_OWNED_LUA, List.of(key, claim.ownerKey()),
+                            List.of(json, claim.deliveryId(), claim.claimToken(),
+                                    Long.toString(expectedStoredAttempts), claim.commitTarget()));
             if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);
+            }
+            if (Long.valueOf(-8L).equals(updated)) {
+                LOG.info("Webhook checkpoint skipped because the attempt was already committed: delivery_id={} status={}",
+                        safe(delivery.getDeliveryId()), delivery.getStatus());
+                return false;
             }
             if (!Long.valueOf(1L).equals(updated)) {
                 LOG.warn("Webhook delivery transition rejected because the claim was superseded, the record disappeared, or its state was already terminal: delivery_id={} status={} result={}",

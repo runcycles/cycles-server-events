@@ -476,7 +476,8 @@ public class DeliveryQueueRepository {
             local lane, successor = prepare_finish(ARGV[7], KEYS[9], KEYS[10], ARGV[1], KEYS[11])
             local payload = ''
             if redis.call('TYPE', KEYS[5]).ok == 'string' then payload = redis.call('GET', KEYS[5]) end
-            if ARGV[8] ~= '' and payload ~= ARGV[8] then return 0 end
+            -- Still owned, but the row changed since it was judged corrupt: let the owner reread it.
+            if ARGV[8] ~= '' and payload ~= ARGV[8] then return -1 end
             local dead_letter = cjson.encode({
               delivery_id=ARGV[1],
               reason=ARGV[5],
@@ -765,6 +766,19 @@ public class DeliveryQueueRepository {
     }
 
     public boolean deadLetterCorruptOwned(ClaimedDelivery claim, long nowMillis, String corruptEventId, String snapshot) {
+        return quarantineOwned(claim, nowMillis, corruptEventId, snapshot) == QuarantineOutcome.QUARANTINED;
+    }
+
+    /** Outcome of a fenced quarantine attempt. */
+    public enum QuarantineOutcome {
+        QUARANTINED,
+        /** The claim is still owned but the stored row no longer equals the corrupt snapshot. */
+        SNAPSHOT_CHANGED,
+        /** Another owner or a missing processing entry is responsible for this delivery. */
+        NOT_RESOLVED
+    }
+
+    public QuarantineOutcome quarantineOwned(ClaimedDelivery claim, long nowMillis, String corruptEventId, String snapshot) {
         requireClaim(claim);
         if (nowMillis < 0) {
             throw new IllegalArgumentException("quarantine time must be non-negative");
@@ -777,7 +791,8 @@ public class DeliveryQueueRepository {
                     List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis), Integer.toString(failedMaxLen),
                             corruptEventId == null ? "corrupt_record" : "corrupt_event",
                             corruptEventId == null ? "" : corruptEventId, claim.stage().name(), snapshot == null ? "" : snapshot));
-            return Long.valueOf(1L).equals(result);
+            if (Long.valueOf(1L).equals(result)) return QuarantineOutcome.QUARANTINED;
+            return Long.valueOf(-1L).equals(result) ? QuarantineOutcome.SNAPSHOT_CHANGED : QuarantineOutcome.NOT_RESOLVED;
         }
     }
 

@@ -165,7 +165,7 @@ built-in baseline. Unspecified addresses are rejected semantically. The
 development-only `WEBHOOK_URL_GUARD_ALLOW_PRIVATE_NETWORKS=true` escape hatch
 disables only the baseline, logs a warning, and does not override admin ranges
 or the unspecified-address check. A malformed CIDR defers the delivery and increments
-`cycles_webhook_security_config_indeterminate_total`. The guard checks URL allowlist patterns before DNS. Use absolute HTTP(S) patterns. Scheme, authority, path, query and fragment match separately. A host wildcard stays within the host and a path wildcard stays within one path segment. Include a query pattern for endpoints that require a query string. An unresolved allowed hostname
+`cycles_webhook_security_config_indeterminate_total`. The guard checks URL allowlist patterns before DNS. Scheme, authority, path, query and fragment match separately, so a host wildcard never leaves the host. A path wildcard spans path segments. A pattern whose path ends in `*` and has no query or fragment of its own, such as `https://*.example.com/*`, also accepts any query and fragment. A pattern without a scheme, or with `*://`, matches either web scheme, and HTTP still requires `allow_http`. Unicode hostnames in patterns match their punycode form. An unresolved allowed hostname
 uses the subscription’s retry policy. Every retry rechecks the resolved addresses.
 The HTTP/1.1 client connects directly to an address approved for that attempt. TLS
 verification, SNI and the Host header use the subscription hostname. The baseline

@@ -1471,7 +1471,56 @@ class RedisAtomicityIntegrationTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"subscription_id,replacement", "status,SUCCESS"})
+    @ValueSource(ints = {200, 503})
+    void aTerminalReceiptForARetargetedRowFinalizesTheContactedSubscription(int code) throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, code, false);
+            db.set("webhook:sub", recovery.webhook);
+            var row = (ObjectNode)mapper.readTree(db.get("delivery:del"));
+            row.put("subscription_id", "replacement");
+            db.set("delivery:del", mapper.writeValueAsString(row));
+            db.set("webhook:replacement", recovery.webhook.replace("\"sub\"", "\"replacement\""));
+
+            recovery.reconcile();
+
+            var stored = recovery.store.findById("del");
+            assertThat(stored.getSubscriptionId()).isEqualTo("replacement");
+            assertThat(stored.getStatus()).isEqualTo(code == 200 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
+            // Health belongs to the endpoint that answered, not to the new target.
+            assertThat(mapper.readTree(db.get("webhook:sub")).has(code == 200 ? "last_success_at" : "last_failure_at")).isTrue();
+            assertThat(mapper.readTree(db.get("webhook:replacement")).has("last_triggered_at")).isFalse();
+        }
+    }
+
+    @Test
+    void aCheckpointIsRefusedOnceTheAttemptWasAlreadyCommitted() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var store = new DeliveryRepository(pool, mapper);
+        try (var db = pool.getResource()) {
+            seedPending(db, "{\"subscription_id\":\"sub\",\"status\":\"ACTIVE\"}");
+            db.lpush("dispatch:pending", "del");
+            var claim = queue.claimPending(1);
+            var committed = store.findById("del");
+            committed.setStatus(DeliveryStatus.RETRYING);
+            committed.setAttempts(1);
+            committed.setNextRetryAt(Instant.now().plusSeconds(60));
+            db.set("delivery:del", mapper.writeValueAsString(committed));
+            String before = db.get("delivery:del");
+            var receipt = new Delivery.RetryCommit("sub", "tenant", 5, Instant.now());
+
+            // The stored row already holds attempt 1: the retry commit applied and only its reply was lost.
+            assertThat(store.checkpointRetry(committed, claim, receipt)).isFalse();
+            assertThat(db.get("delivery:del")).isEqualTo(before);
+
+            // A following attempt that really failed to commit is checkpointed.
+            committed.setAttempts(2);
+            assertThat(store.checkpointRetry(committed, claim, receipt)).isTrue();
+            assertThat(store.findById("del").getRetryCommit()).isEqualTo(receipt);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"status,SUCCESS"})
     void inconsistentCheckpointQuarantineRequiresTheExactSnapshot(String field, String value) throws Exception {
         try (var db = pool.getResource()) {
             var recovery = new TerminalRecovery(db, 503, false);
@@ -1484,6 +1533,8 @@ class RedisAtomicityIntegrationTest {
             assertThatThrownBy(() -> recovery.handler.routingTenant(admission))
                     .isInstanceOfSatisfying(DeliveryRepository.CorruptDeliveryRecordException.class,
                             corrupt -> assertThat(corrupt.snapshot()).isEqualTo(invalid));
+            assertThat(recovery.queue.quarantineOwned(admission, 1, null, "obsolete snapshot"))
+                    .isEqualTo(DeliveryQueueRepository.QuarantineOutcome.SNAPSHOT_CHANGED);
             assertThat(recovery.queue.deadLetterCorruptOwned(admission, 1, null, "obsolete snapshot")).isFalse();
             assertThat(recovery.queue.deadLetterCorruptOwned(admission, 2, null, invalid)).isTrue();
             assertThat(db.llen("dispatch:failed")).isOne();

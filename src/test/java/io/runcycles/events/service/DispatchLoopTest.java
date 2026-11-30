@@ -189,6 +189,40 @@ class DispatchLoopTest {
     }
 
     @Test
+    void aRowRewrittenBeforeQuarantineIsDeferredForAnotherRead() {
+        ClaimedDelivery claim = new ClaimedDelivery("del-corrupt", "claim-corrupt");
+        var corrupt = mock(CorruptDeliveryRecordException.class);
+        when(corrupt.snapshot()).thenReturn("{\"stale\":true}");
+        doThrow(corrupt).when(deliveryHandler).handle(claim);
+        when(queueRepository.quarantineOwned(eq(claim), anyLong(), isNull(), eq("{\"stale\":true}")))
+                .thenReturn(DeliveryQueueRepository.QuarantineOutcome.SNAPSHOT_CHANGED);
+
+        dispatchLoop.processClaim(claim);
+
+        verify(queueRepository).deferOwned(claim);
+        verify(metrics, never()).recordDeliveryDeadLettered(anyString());
+    }
+
+    @Test
+    void anAdmissionRowRewrittenBeforeQuarantineReturnsToTheFront() {
+        var claim = new ClaimedDelivery("bad", "owner");
+        when(queueRepository.claimNext(5)).thenReturn(claim);
+        var corrupt = mock(CorruptDeliveryRecordException.class);
+        when(corrupt.snapshot()).thenReturn("raw");
+        when(deliveryHandler.routingTenant(claim)).thenThrow(corrupt);
+        when(queueRepository.quarantineOwned(eq(claim), anyLong(), isNull(), eq("raw")))
+                .thenReturn(DeliveryQueueRepository.QuarantineOutcome.SNAPSHOT_CHANGED,
+                        DeliveryQueueRepository.QuarantineOutcome.QUARANTINED);
+
+        dispatchLoop.processNext();
+        verify(queueRepository).returnAdmissionToFront(claim);
+
+        // A snapshot quarantine that commits is counted like any other.
+        dispatchLoop.processNext();
+        verify(metrics).recordDeliveryDeadLettered("corrupt_record");
+    }
+
+    @Test
     void supersededCorruptRecordIsNotCountedAsQuarantined() {
         ClaimedDelivery claim = new ClaimedDelivery("del-corrupt", "claim-stale");
         doThrow(new CorruptDeliveryRecordException(

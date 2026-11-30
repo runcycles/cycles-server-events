@@ -20,6 +20,22 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [Unreleased]
+
+### Fixed
+
+- `allowed_url_patterns` matching is compatible with the admin plane again while keeping the host pinned. In a pattern such as `https://*.example.com/*`, the path wildcard spans path segments and also allows a query and fragment. Scheme-less and `*://` patterns match either web scheme, and Unicode hostnames in patterns match their punycode form. PR #195 had made such URLs fail permanently at delivery.
+- A corrupt subscription record now fails its deliveries with reason `subscription_corrupt`. Before, the deliveries were dead-lettered as corrupt delivery records.
+- Saved attempt checkpoints:
+  - A checkpoint is never written over a retry that already committed.
+  - A delivery retargeted after its send is no longer quarantined.
+  - An unrecoverable finalization error after the HTTP send keeps the response and quarantines the delivery instead of resending it.
+- A delivery that changes while it is being quarantined is reread immediately.
+
+### Upgrade
+
+- Stop senders running 0.1.25.30 or earlier before starting this version. Older workers ignore retry checkpoints and can resend that attempt. See the [upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers).
+
 ## [0.1.25.30] — 2026-11-30
 
 - **Upgrade from 0.1.25.29 or earlier.** Stop older senders before starting 0.1.25.30. Before rolling back, let upgraded workers finish pending subscription health updates. Older workers can acknowledge a delivery while that work is still pending. [Upgrade and rollback procedure](OPERATIONS.md#upgrading-dispatch-workers)
