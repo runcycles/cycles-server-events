@@ -39,15 +39,20 @@ public class DeliveryRepository {
 
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
             DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + CHECK_OWNED_DELIVERY_LUA + """
-            local lane, successor = prepare_finish(ARGV[6], KEYS[8], KEYS[9], ARGV[2])
+            local lane, successor = prepare_finish(ARGV[6], KEYS[8], KEYS[9], ARGV[2], KEYS[10])
+            redis.call('ZSCORE', KEYS[3], ARGV[2])
+            if ARGV[6] == 'SEND' then
+              redis.call('LLEN', KEYS[6])
+              redis.call('ZSCORE', KEYS[7], ARGV[2])
+            end
+            if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
             """ + WRITE_DELIVERY_LUA + """
             redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
-            if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
             if ARGV[6] == 'SEND' then
+              finish_send(lane, successor, KEYS[8], KEYS[9], ARGV[2], KEYS[10])
               redis.call('LREM', KEYS[6], 1, ARGV[2])
               redis.call('ZREM', KEYS[7], ARGV[2])
               redis.call('HDEL', KEYS[2], ARGV[2])
-              finish_send(lane, successor, KEYS[8], KEYS[9], ARGV[2])
             end
             return 1
             """;
@@ -169,7 +174,7 @@ public class DeliveryRepository {
                             claim.ownerKey(),
                             DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
                             DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
-                            DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY),
+                            DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY, DeliveryQueueRepository.SEND_SUBSCRIPTIONS),
                     java.util.List.of(json, claim.deliveryId(), claim.claimToken(),
                             Long.toString(nextRetryAtMillis), requestDispatched ? "sent" : "unsent", claim.stage().name()));
             if (Long.valueOf(-4L).equals(updated)) {

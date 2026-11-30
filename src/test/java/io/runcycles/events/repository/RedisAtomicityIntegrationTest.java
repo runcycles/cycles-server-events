@@ -133,6 +133,85 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void ackSurvivesOrderingIndexFaultAndReleasesBothFollowersOnce() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String id : List.of("head", "follower")) {
+                jedis.rpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), "tenant");
+            }
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "tenant",
+                    Delivery.builder().status(DeliveryStatus.PENDING).build())).isFalse();
+            String members = "dispatch:ordering:members";
+            jedis.hset(members, "parked", "dispatch:ordering:tenant:tenant");
+            jedis.rpush("dispatch:ordering:tenant:tenant", "parked");
+            jedis.rename(members, "backup");
+            jedis.set(members, "wrong type");
+            assertThatThrownBy(() -> queue.ack(head)).isInstanceOf(JedisDataException.class);
+            jedis.rename("backup", members);
+            jedis.set("dispatch:pending", "wrong type");
+            assertThatThrownBy(() -> queue.ack(head)).isInstanceOf(JedisDataException.class);
+            jedis.del("dispatch:pending");
+            assertThat(queue.ack(head)).isTrue();
+            assertThat(queue.ack(head)).isFalse();
+            assertThat(jedis.lrange("dispatch:pending", 0, -1)).containsExactly("parked");
+            assertThat(jedis.lrange("dispatch:send:ready", 0, -1)).containsExactly("follower");
+        }
+    }
+
+    @Test
+    void missingSendingListRestoresOnlyItsLaneHeadAndFencesTheOldOwner() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String id : List.of("head", "follower")) {
+                jedis.set("delivery:" + id, "{\"subscription_id\":\"shared\"}");
+                jedis.rpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), "tenant");
+            }
+            var lost = queue.claimReady();
+            jedis.del("dispatch:sending");
+            assertThat(queue.ack(lost)).isFalse();
+            assertThat(queue.deadLetterCorruptOwned(lost, 1)).isFalse();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isOne();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            assertThat(jedis.exists("dispatch:sending:subscriptions")).isFalse();
+            var recovered = queue.claimReady();
+            assertThat(recovered.deliveryId()).isEqualTo("head");
+            assertThat(queue.ack(lost)).isFalse();
+            assertThat(jedis.hget("dispatch:sending:subscriptions", "subscription:shared")).isEqualTo("head");
+            assertThat(queue.ack(recovered)).isTrue();
+            assertThat(queue.claimReady().deliveryId()).isEqualTo("follower");
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void oneSubscriptionSerializesAcrossTenantsWhileAnotherCanSend() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String id : List.of("one", "two", "independent")) {
+                String sub = id.equals("independent") ? "other" : "shared";
+                jedis.set("delivery:" + id, "{\"subscription_id\":\"" + sub + "\"}");
+                jedis.rpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), id);
+            }
+            var first = queue.claimReady();
+            jedis.rpush("dispatch:send:ready", first.deliveryId()); // replayed copy of an active head
+            var other = queue.claimReady();
+            assertThat(first.deliveryId()).isEqualTo("one");
+            assertThat(other.deliveryId()).isEqualTo("independent");
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.ack(other)).isTrue();
+            assertThat(queue.ack(first)).isTrue();
+            var second = queue.claimReady();
+            assertThat(second.deliveryId()).isEqualTo("two");
+            assertThat(queue.ack(second)).isTrue();
+            assertThat(jedis.exists("dispatch:sending:subscriptions")).isFalse();
+        }
+    }
+
+    @Test
     void sharedSubscriptionTimestampsUseOccurrenceOrderAcrossOutcomes() throws Exception {
         var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
         var base = Instant.parse("2026-11-29T00:00:00Z");
@@ -157,9 +236,46 @@ class RedisAtomicityIntegrationTest {
                 }
             }
             JsonNode row = mapper.readTree(jedis.get("webhook:shared"));
+            assertThat(row.path("consecutive_failures").intValue()).isZero();
+            assertThat(row.path("status").textValue()).isEqualTo("ACTIVE");
             assertThat(row.path("last_triggered_at").textValue()).isEqualTo(base.plusMillis(900).toString());
             assertThat(row.path("last_success_at").textValue()).isEqualTo(base.plusMillis(900).toString());
             assertThat(row.path("last_failure_at").textValue()).isEqualTo(base.plusMillis(800).toString());
+        }
+    }
+
+    @Test
+    void lateFailureCannotDisableSubscriptionAndLateSuccessKeepsOnlyNewerFailures() throws Exception {
+        var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
+        try (var jedis = pool.getResource()) {
+            for (var times : List.of(List.of(2, 1, 3), List.of(1, 3, 4, 2))) {
+                String sub = "ordered-" + times.size();
+                int threshold = times.size() == 3 ? 1 : 3;
+                jedis.set("webhook:" + sub, "{\"status\":\"ACTIVE\",\"disable_after_failures\":" + threshold + "}");
+                for (int time : times) {
+                    String id = sub + "-" + time;
+                    var at = Instant.EPOCH.plusNanos(time);
+                    var claim = new ClaimedDelivery(id, "owner", DeliveryQueueRepository.Stage.SEND);
+                    jedis.hset(claim.ownerKey(), id, claim.claimToken());
+                    jedis.set("delivery:" + id, "{\"status\":\"PENDING\"}");
+                    var row = Delivery.builder().deliveryId(id).subscriptionId(sub)
+                            .status(time == 2 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED).build();
+                    if (time == 2) {
+                        assertThat(subscriptions.finalizeDeliverySuccess(sub, claim, row, at).applied()).isTrue();
+                    } else {
+                        var result = subscriptions.finalizeDeliveryFailure(sub, claim, row, at, threshold,
+                                DispatcherEventTask.create("disable-" + id, new Event()),
+                                DispatcherEventTask.create("failure-" + id, new Event()));
+                        assertThat(result.applied()).isTrue();
+                        assertThat(result.disabledNow()).isFalse();
+                    }
+                }
+                JsonNode row = mapper.readTree(jedis.get("webhook:" + sub));
+                assertThat(row.path("consecutive_failures").intValue()).isEqualTo(times.size() - 2);
+                assertThat(jedis.zcard("dispatch:failure-streak:" + sub)).isEqualTo(times.size() - 2);
+                assertThat(jedis.ttl("dispatch:failure-streak:" + sub)).isPositive();
+                assertThat(row.path("status").textValue()).isEqualTo("ACTIVE");
+            }
         }
     }
 

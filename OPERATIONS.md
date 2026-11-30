@@ -442,7 +442,7 @@ Contributions of a packaged dashboard JSON are welcome.
 
 For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starting upgraded replicas. The new workers route the existing producer queue into durable tenant send queues. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
 
-Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*`, `dispatch:failure-streak:*` and `dispatch:recovery:staged`, including `ZLEXCOUNT` and `ZREMRANGEBYLEX` for failure accounting, `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
 ### Rolling back tenant-ordered dispatch
 

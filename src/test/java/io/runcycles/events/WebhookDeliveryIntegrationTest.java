@@ -166,6 +166,7 @@ class WebhookDeliveryIntegrationTest {
             // 1. Write subscription (simulates admin server)
             Map<String, Object> subscription = Map.ofEntries(
                     Map.entry("subscription_id", SUBSCRIPTION_ID),
+                    Map.entry("last_success_at", "invalid legacy timestamp"),
                     Map.entry("encrypted_headers", crypto.encrypt(objectMapper.writeValueAsString(
                             Map.of("Authorization", "Bearer integration-test")))),
                     Map.entry("tenant_id", TENANT_ID),
@@ -233,6 +234,8 @@ class WebhookDeliveryIntegrationTest {
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
                     .untilAsserted(() -> assertThat(jedis.get("delivery:" + deliveryId))
                             .contains("\"status\":\"SUCCESS\""));
+            assertThat(Instant.parse(objectMapper.readTree(jedis.get("webhook:" + SUBSCRIPTION_ID))
+                    .get("last_success_at").textValue())).isAfter(Instant.EPOCH);
             String deliveryJson = jedis.get("delivery:" + deliveryId);
             assertThat(deliveryJson).contains("\"status\":\"SUCCESS\"");
             assertThat(deliveryJson).contains("\"response_status\":200");

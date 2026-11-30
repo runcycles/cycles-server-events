@@ -80,6 +80,16 @@ class DeliveryRepositoryTest {
     }
 
     @Test
+    void numericSubscriptionIdCannotBypassTheSendReservation() {
+        when(jedis.get("delivery:del")).thenReturn("""
+                {"delivery_id":"del","event_id":"evt","subscription_id":123,
+                 "status":"PENDING","attempted_at":"2026-01-01T00:00:00Z"}
+                """);
+        assertThatThrownBy(() -> repository.findById("del"))
+                .isInstanceOf(CorruptDeliveryRecordException.class).hasMessageContaining("identity");
+    }
+
+    @Test
     void numericStatusCannotBeInterpretedAsAnEnumOrdinal() {
         when(jedis.get("delivery:del")).thenReturn("""
                 {"delivery_id":"del","event_id":"evt","subscription_id":"sub",
@@ -255,7 +265,7 @@ class DeliveryRepositoryTest {
 
         verify(jedis).eval(anyString(), eq(java.util.List.of("delivery:del-1",
                         "dispatch:processing:claim_owner", "dispatch:retry", "dispatch:ordering:members", "dispatch:pending", "dispatch:processing",
-                        "dispatch:processing:claimed_at", "dispatch:send:members", "dispatch:send:ready")),
+                        "dispatch:processing:claimed_at", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions")),
                 eq(java.util.List.of(objectMapper.writeValueAsString(delivery),
                         "del-1", "token", "1234", "unsent", "ADMISSION")));
         assertThatThrownBy(() -> repository.updateOwnedAndScheduleRetry(delivery, claim, -1))

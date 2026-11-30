@@ -107,7 +107,7 @@ class DeliveryQueueRepositoryTest {
 
         verify(jedis).eval(anyString(),
                 eq(List.of("dispatch:processing", "dispatch:processing:claimed_at",
-                        "dispatch:processing:claim_owner", "dispatch:ordering:members", "dispatch:pending", "dispatch:send:members", "dispatch:send:ready")),
+                        "dispatch:processing:claim_owner", "dispatch:ordering:members", "dispatch:pending", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions")),
                 eq(List.of("del-1", "claim-1", "RELEASE", "ADMISSION")));
     }
 
@@ -212,7 +212,7 @@ class DeliveryQueueRepositoryTest {
         verify(jedis, times(2)).eval(anyString(),
                 eq(List.of("dispatch:failed", "dispatch:processing",
                         "dispatch:processing:claimed_at", "dispatch:processing:claim_owner",
-                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready")),
+                        "delivery:del-1", "dispatch:ordering:members", "dispatch:pending", "dispatch:retry", "dispatch:send:members", "dispatch:send:ready", "dispatch:sending:subscriptions")),
                 eq(List.of("del-1", "claim-1", "1234", "10000", "corrupt_record", "", "ADMISSION")));
     }
 

@@ -3,6 +3,8 @@ package io.runcycles.events.model;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.databind.JsonNode;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -87,4 +89,11 @@ public class Delivery {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonProperty("traceparent_inbound_valid")
     private Boolean traceparentInboundValid;
+
+    // Use the same string identity as the Redis subscription reservation. Other JSON
+    // types leave the ID missing and are quarantined by the repository's identity check.
+    @JsonSetter("subscription_id")
+    private void readSubscriptionId(JsonNode value) {
+        subscriptionId = value == null ? null : value.textValue();
+    }
 }

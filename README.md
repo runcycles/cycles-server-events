@@ -281,6 +281,8 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatch:send:tenant:{tenantId}` / `dispatch:send:members` | LIST / HASH | Events admission | Events senders | Ordered send backlog and delivery-to-queue membership |
 | `dispatch:send:ready` | LIST | Events admission, completion and recovery | Events senders | One eligible head per ready tenant |
 | `dispatch:sending` / `dispatch:sending:claim_owner` / `dispatch:sending:claimed_at` | LIST / HASH / ZSET | Events senders | Events completion and recovery | Active sends, fenced ownership and recovery deadlines |
+| `dispatch:sending:subscriptions` | HASH | Events senders | Events completion and recovery | Reserves one active send per subscription across tenants and replicas |
+| `dispatch:failure-streak:{subId}` | ZSET | Events terminal failures and successes | Events subscription finalization | Failure times used to count outcomes after a late success. Clears on a newer success and expires after the delivery retention period. |
 | `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
 | `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
 | `dispatch:retry` | ZSET | Events (ZADD) | Events (ZRANGEBYSCORE) | Retry queue (score = timestamp) |
@@ -301,7 +303,7 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Completing a head wakes its successor behind other ready tenants. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Deliveries to the same subscription also take turns across tenants so an outstanding success cannot arrive after an erroneous disable. Independent subscriptions can send concurrently. Completing a head wakes its successor behind other ready tenants. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
 
 Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
 

@@ -37,24 +37,39 @@ public class DeliveryQueueRepository {
     private static final String SEND_OWNERS = "dispatch:sending:claim_owner";
     private static final String SEND_TIMES = "dispatch:sending:claimed_at";
 
+    static final String SEND_SUBSCRIPTIONS = "dispatch:sending:subscriptions";
+
+    private static final String RELEASE_SUBSCRIPTION_LUA = """
+            local function release_subscription(index, id)
+              local sub = redis.call('HGET', index, 'delivery:' .. id)
+              if sub then
+                if redis.call('HGET', index, sub) == id then redis.call('HDEL', index, sub) end
+                redis.call('HDEL', index, 'delivery:' .. id)
+              end
+            end
+            """;
+
     // Each ready ID is the head of one tenant. Its successor joins behind other ready tenants.
-    static final String FINISH_SEND_LUA = """
+    static final String FINISH_SEND_LUA = RELEASE_SUBSCRIPTION_LUA + """
             -- Read the lane and validate the wake destination before clearing claim ownership.
-            local function prepare_finish(stage, members, ready, id)
+            local function prepare_finish(stage, members, ready, id, subscriptions)
               if stage ~= 'SEND' then return end
+              redis.call('HLEN', subscriptions)
               local lane = redis.call('HGET', members, id)
               if lane and redis.call('LINDEX', lane, 0) == id then
                 local successor = redis.call('LINDEX', lane, 1)
                 if successor then redis.call('LLEN', ready) end
                 return lane, successor
               end
+              return false -- send generation whose original lane is already gone
             end
-            local function finish_send(lane, successor, members, ready, id)
+            local function finish_send(lane, successor, members, ready, id, subscriptions)
               if lane then
                 if successor then redis.call('LPUSH', ready, successor) end
                 redis.call('LPOP', lane)
                 redis.call('HDEL', members, id)
               end
+              if lane ~= nil then release_subscription(subscriptions, id) end
             end
             """;
 
@@ -105,10 +120,10 @@ public class DeliveryQueueRepository {
             local function advance_head(members, pending, id)
               local queue = redis.call('HGET', members, id)
               if queue and redis.call('LINDEX', queue, 0) == id then
+                local successor = redis.call('LINDEX', queue, 1)
+                if successor then redis.call('LPUSH', pending, successor) end
                 redis.call('LPOP', queue)
                 redis.call('HDEL', members, id)
-                local successor = redis.call('LINDEX', queue, 0)
-                if successor then redis.call('LPUSH', pending, successor) end
               elseif queue then
                 redis.call('LREM', queue, 1, id)
                 redis.call('HDEL', members, id)
@@ -118,23 +133,28 @@ public class DeliveryQueueRepository {
 
     private static final String ACK_PROCESSING_LUA = FINISH_SEND_LUA + ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
-            local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1])
-            local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
-            redis.call('ZREM', KEYS[2], ARGV[1])
+            if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+            local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1], KEYS[8])
+            redis.call('ZSCORE', KEYS[2], ARGV[1])
+            if ARGV[3] == 'RELEASE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
+            finish_send(lane, successor, KEYS[6], KEYS[7], ARGV[1], KEYS[8])
+            redis.call('LREM', KEYS[1], 1, ARGV[1])
             redis.call('HDEL', KEYS[3], ARGV[1])
-            if removed > 0 and ARGV[3] == 'RELEASE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
-            finish_send(lane, successor, KEYS[6], KEYS[7], ARGV[1])
-            return removed
+            redis.call('ZREM', KEYS[2], ARGV[1])
+            return 1
             """;
 
     private static final String DEAD_LETTER_CORRUPT_OWNED_LUA = FINISH_SEND_LUA + ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[4], ARGV[1]) ~= ARGV[2] then return 0 end
             if not redis.call('LPOS', KEYS[2], ARGV[1]) then
-              redis.call('ZREM', KEYS[3], ARGV[1])
-              redis.call('HDEL', KEYS[4], ARGV[1])
+              -- A missing send list can be repaired from the stale claim and tenant lane.
+              if ARGV[7] ~= 'SEND' then
+                redis.call('ZREM', KEYS[3], ARGV[1])
+                redis.call('HDEL', KEYS[4], ARGV[1])
+              end
               return 0
             end
-            local lane, successor = prepare_finish(ARGV[7], KEYS[9], KEYS[10], ARGV[1])
+            local lane, successor = prepare_finish(ARGV[7], KEYS[9], KEYS[10], ARGV[1], KEYS[11])
             local payload = ''
             if redis.call('TYPE', KEYS[5]).ok == 'string' then payload = redis.call('GET', KEYS[5]) end
             local dead_letter = cjson.encode({
@@ -144,14 +164,17 @@ public class DeliveryQueueRepository {
               quarantined_at_ms=tonumber(ARGV[3]),
               payload=payload or ''
             })
+            redis.call('LLEN', KEYS[1])
+            redis.call('ZSCORE', KEYS[3], ARGV[1])
+            redis.call('ZSCORE', KEYS[8], ARGV[1])
+            advance_head(KEYS[6], KEYS[7], ARGV[1])
             redis.call('LPUSH', KEYS[1], dead_letter)
             redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[4]) - 1)
-            redis.call('ZREM', KEYS[3], ARGV[1])
-            redis.call('HDEL', KEYS[4], ARGV[1])
-            redis.call('LREM', KEYS[2], 1, ARGV[1])
+            finish_send(lane, successor, KEYS[9], KEYS[10], ARGV[1], KEYS[11])
             redis.call('ZREM', KEYS[8], ARGV[1])
-            advance_head(KEYS[6], KEYS[7], ARGV[1])
-            finish_send(lane, successor, KEYS[9], KEYS[10], ARGV[1])
+            redis.call('LREM', KEYS[2], 1, ARGV[1])
+            redis.call('HDEL', KEYS[4], ARGV[1])
+            redis.call('ZREM', KEYS[3], ARGV[1])
             return 1
             """;
 
@@ -300,7 +323,7 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(ACK_PROCESSING_LUA,
                     List.of(claim.processingKey(), claim.timeKey(), claim.ownerKey(),
-                            TENANT_MEMBERS_KEY, PENDING_KEY, SEND_MEMBERS, READY_KEY),
+                            TENANT_MEMBERS_KEY, PENDING_KEY, SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS),
                     List.of(claim.deliveryId(), claim.claimToken(), position.name(), claim.stage().name()));
             return Long.valueOf(1L).equals(result);
         }
@@ -353,15 +376,17 @@ public class DeliveryQueueRepository {
                       local ok, delivery = pcall(cjson.decode, raw)
                       if not ok or type(delivery) ~= 'table' or delivery.status ~= 'RETRYING' then return 0 end
                     end
-                    local lane, successor = prepare_finish(ARGV[4], KEYS[7], KEYS[8], ARGV[1])
+                    local lane, successor = prepare_finish(ARGV[4], KEYS[7], KEYS[8], ARGV[1], KEYS[9])
+                    redis.call('LLEN', KEYS[1])
+                    redis.call('ZSCORE', KEYS[2], ARGV[1])
                     redis.call('ZADD', KEYS[4], 'NX', ARGV[3], ARGV[1])
+                    finish_send(lane, successor, KEYS[7], KEYS[8], ARGV[1], KEYS[9])
                     redis.call('LREM', KEYS[1], 1, ARGV[1])
-                    redis.call('ZREM', KEYS[2], ARGV[1])
                     redis.call('HDEL', KEYS[3], ARGV[1])
-                    finish_send(lane, successor, KEYS[7], KEYS[8], ARGV[1])
+                    redis.call('ZREM', KEYS[2], ARGV[1])
                     return 1
                     """, List.of(claim.processingKey(), claim.timeKey(), claim.ownerKey(), RETRY_KEY,
-                            TENANT_MEMBERS_KEY, "delivery:" + claim.deliveryId(), SEND_MEMBERS, READY_KEY),
+                            TENANT_MEMBERS_KEY, "delivery:" + claim.deliveryId(), SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS),
                     List.of(claim.deliveryId(), claim.claimToken(),
                             Long.toString(System.currentTimeMillis() + recoveryIdleMs), claim.stage().name()));
             return Long.valueOf(1L).equals(result);
@@ -385,7 +410,7 @@ public class DeliveryQueueRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(DEAD_LETTER_CORRUPT_OWNED_LUA,
                     List.of(FAILED_KEY, claim.processingKey(), claim.timeKey(), claim.ownerKey(),
-                            "delivery:" + claim.deliveryId(), TENANT_MEMBERS_KEY, PENDING_KEY, RETRY_KEY, SEND_MEMBERS, READY_KEY),
+                            "delivery:" + claim.deliveryId(), TENANT_MEMBERS_KEY, PENDING_KEY, RETRY_KEY, SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS),
                     List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis), Integer.toString(failedMaxLen),
                             corruptEventId == null ? "corrupt_record" : "corrupt_event",
                             corruptEventId == null ? "" : corruptEventId, claim.stage().name()));
@@ -468,13 +493,36 @@ public class DeliveryQueueRepository {
         String token = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
             Object id = jedis.eval("""
-                    local id = redis.call('LINDEX', KEYS[1], -1)
-                    if not id then return nil end
-                    -- Metadata can be overwritten on replay. Move the only ready copy last.
-                    redis.call('ZADD', KEYS[3], ARGV[2], id)
-                    redis.call('HSET', KEYS[4], id, ARGV[1])
-                    return redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
-                    """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS),
+                    -- A system subscription can appear at the head of several event tenants.
+                    -- Serialize its HTTP outcomes while allowing other subscriptions to proceed.
+                    local count = math.min(redis.call('LLEN', KEYS[1]), 32)
+                    for i = 1, count do
+                      local id = redis.call('LINDEX', KEYS[1], -1)
+                      local subscription = nil
+                      local key = 'delivery:' .. id
+                      if redis.call('TYPE', key).ok == 'string' then
+                        local ok, row = pcall(cjson.decode, redis.call('GET', key))
+                        if ok and type(row) == 'table' and type(row.subscription_id) == 'string' then
+                          subscription = 'subscription:' .. row.subscription_id
+                        end
+                      end
+                      local active = subscription and redis.call('HGET', KEYS[5], subscription)
+                      if redis.call('HEXISTS', KEYS[4], id) == 1 and redis.call('LPOS', KEYS[2], id) then
+                        -- Another ready copy cannot supersede the active send generation.
+                        redis.call('RPOP', KEYS[1])
+                      elseif not active or active == id or redis.call('HEXISTS', KEYS[4], active) == 0 then
+                        redis.call('ZADD', KEYS[3], ARGV[2], id)
+                        redis.call('HSET', KEYS[4], id, ARGV[1])
+                        if subscription then
+                          redis.call('HSET', KEYS[5], subscription, id, 'delivery:' .. id, subscription)
+                        end
+                        return redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
+                      else
+                        redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')
+                      end
+                    end
+                    return nil
+                    """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS, SEND_SUBSCRIPTIONS),
                     List.of(token, Long.toString(System.currentTimeMillis())));
             return id == null ? null : new ClaimedDelivery((String) id, token, Stage.SEND);
         }
@@ -483,22 +531,29 @@ public class DeliveryQueueRepository {
     /** Reissue a stale send at the head of its own tenant queue. */
     public long recoverStaleSends(long cutoff) {
         try (Jedis jedis = jedisPool.getResource()) {
-            return (long) jedis.eval("""
+            return (long) jedis.eval(RELEASE_SUBSCRIPTION_LUA + """
                     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+                    if #ids == 0 then return 0 end
+                    redis.call('LLEN', KEYS[1])
+                    redis.call('HLEN', KEYS[3])
+                    redis.call('HLEN', KEYS[7])
                     local moved = 0
                     for _, id in ipairs(ids) do
-                      -- A failed LMOVE already left the ID ready. Only restore an actual send.
-                      if redis.call('LPOS', KEYS[1], id) then
-                        redis.call('ZREM', KEYS[5], id)
-                        redis.call('LPUSH', KEYS[4], id)
-                        redis.call('LREM', KEYS[1], 1, id)
-                        moved = moved + 1
+                      local lane = redis.call('HGET', KEYS[6], id)
+                      if lane and redis.call('LINDEX', lane, 0) == id then
+                        if not redis.call('LPOS', KEYS[4], id) then
+                          redis.call('ZREM', KEYS[5], id)
+                          redis.call('LPUSH', KEYS[4], id)
+                          moved = moved + 1
+                        end
                       end
+                      redis.call('LREM', KEYS[1], 1, id)
+                      release_subscription(KEYS[7], id)
                       redis.call('HDEL', KEYS[3], id)
                       redis.call('ZREM', KEYS[2], id)
                     end
                     return moved
-                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY),
+                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS, SEND_SUBSCRIPTIONS),
                     List.of(Long.toString(cutoff), Integer.toString(RECOVERY_SCAN_LIMIT)));
         }
     }

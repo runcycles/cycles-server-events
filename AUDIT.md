@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Recovery and subscription health follow-up
+
+A send retains its claim until both tenant queues have advanced. Stale recovery checks the durable tenant head and the ready list when the sending list is missing. Redis regression tests exercise both repairs and check that successors wake once.
+
+Ready heads for the same subscription take turns across replicas. A success wins ties at the same occurrence time. A late success counts only subsequent failures, using a private timestamp index with the delivery retention period. Older rows supply their most recent failure time when detailed history is unavailable. The dispatch read path tolerates malformed operational timestamps, and the HTTP integration test verifies replacement with the actual successful delivery time.
+
+Standalone verification passed 577 tests. The Docker-backed profile passed all 623 tests, with 97.88% line coverage and 96.34% branch coverage.
+
 ## 2026-11-29 — Dispatch ownership and recovery fixes
 
 Concrete subscriptions require an exact match with the tenant on the source event before each send. System subscriptions retain cross-tenant delivery. Subscription success, failure and trigger timestamps retain the latest occurrence when sends complete out of order.
