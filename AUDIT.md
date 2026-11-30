@@ -1,5 +1,22 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Allowlist compatibility and checkpoint follow-ups
+
+Review of main at `ff61f40` (PR #195) found five important and five minor problems. All are fixed here.
+
+- **Allowlist matching (important).** PR #195's matcher let a path `*` match one segment, rejected any query or fragment the pattern did not name, and never matched scheme-less patterns. Subscriptions that admin's `WebhookUrlValidator` accepts, including the spec example `https://*.example.com/*` with `/v1/events` or `?token=1`, were therefore failed permanently at delivery. The host is still matched per component, so a wildcard cannot move the effective host. A path `*` now spans segments. A pattern whose path ends in `*` and has no query or fragment of its own accepts any query and fragment. Scheme-less and `*://` patterns match either web scheme, still subject to `allow_http`. Literal rule host labels are converted to punycode, so Unicode hosts match the transport's ASCII form. The admin validator still matches `*` across the whole URL and needs its own fix.
+- **Corrupt subscription row (important).** It no longer quarantines its valid deliveries as `corrupt_record`. They are marked FAILED with the error `Subscription record is corrupt` and the metric reason `subscription_corrupt`, like a missing subscription. The spec's `system.webhook_delivery_failed` rule covers exhausted retries only, so no meta-event is emitted.
+- **Retry checkpoint after a lost reply (important).** A checkpoint is written only while the stored row still holds the pre-send attempt count. If the retry commit already applied and only its reply was lost, Redis returns `-8` and no stale receipt is written over the committed row.
+- **Retargeted checkpoint (important).** A terminal receipt names the subscription actually contacted. Recovery finalizes that subscription's health and the delivery outcome even if the row was retargeted later. Such a receipt was quarantined before. A retry receipt for a previous target is ignored on read, so normal retarget handling applies and the next owned write drops the field.
+- **Deterministic finalize error after HTTP (important).** An `IllegalArgumentException` from finalization now writes the terminal checkpoint, so the webhook is not resent, and the claim is quarantined rather than deferred forever.
+- **Checkpoint fencing (minor).** A retarget or corruption signal raised while writing a checkpoint now decides how the claim resolves, with the original error attached as suppressed. Only availability failures of the checkpoint are suppressed.
+- **Quarantine against a changed row (minor).** The quarantine script returns `-1` when it still owns the claim but the row differs from the corrupt snapshot. The worker defers the claim, or returns an admission claim to the front, so the row is reread at once instead of after stale-claim recovery.
+- **Rolling deploy (minor).** Older replicas ignore `_retry_commit`. The existing OPERATIONS.md instruction to stop 0.1.25.30-and-earlier senders first now also appears in the CHANGELOG.
+- **Unicode allowlist hosts (minor).** Covered by the punycode conversion above.
+- **Raw row in logs (minor).** `Delivery.checkpointSnapshot` is excluded from Lombok `toString`, `equals` and `hashCode`.
+
+Tests: `WebhookUrlGuardTest` (admin-compatible paths, queries and fragments, host-boundary bypasses, scheme-less patterns, IDN), `DeliveryHandlerTest` (corrupt subscription, deterministic finalize error on first send and on recovery, fencing errors while checkpointing), `DeliveryRepositoryTest` (retargeted receipts, attempt-fenced checkpoints), `DeliveryQueueRepositoryTest` and `DispatchLoopTest` (quarantine outcomes), and `RedisAtomicityIntegrationTest` (retargeted terminal recovery, already-committed retry checkpoint, changed-snapshot quarantine against real Redis).
+
 ## Recovery of stored webhook attempts and URL allowlist matching
 
 - Terminal recovery validates the saved subscription and outcome, including receipts written by 0.1.25.30. An incompatible receipt enters the delivery dead-letter queue under its claim token and exact stored record. Failure alerts enter the outbox during finalization. Recovery honors the earlier version's record of an already staged event.

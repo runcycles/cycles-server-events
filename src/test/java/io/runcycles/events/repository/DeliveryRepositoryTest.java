@@ -398,8 +398,10 @@ class DeliveryRepositoryTest {
     @org.junit.jupiter.params.provider.CsvSource({
             "SUCCESS,current,true", "FAILED,current,true", "SUCCESS,legacy,true", "FAILED,staged,true",
             "SUCCESS,staged,false", "FAILED,missing-disable,false", "SUCCESS,extra-disable,false",
-            "FAILED,changed-status,false", "FAILED,changed-outcome,false", "FAILED,changed-target,false",
-            "FAILED,missing-completion,false"})
+            "FAILED,changed-status,false", "FAILED,changed-outcome,false",
+            // A row retargeted after the send keeps the receipt for the subscription actually contacted.
+            "FAILED,changed-target,true", "SUCCESS,changed-target,true",
+            "FAILED,blank-receipt-target,false", "FAILED,missing-completion,false"})
     void storedTerminalReceiptMustDescribeTheSameDelivery(DeliveryStatus status, String change, boolean valid) throws Exception {
         var event = io.runcycles.events.model.Event.builder().eventType("webhook.disabled").build();
         var task = io.runcycles.events.model.DispatcherEventTask.create("task", event);
@@ -418,6 +420,7 @@ class DeliveryRepositoryTest {
             case "changed-status" -> row.put("status", "SUCCESS");
             case "changed-outcome" -> health.put("outcome", "SUCCESS");
             case "changed-target" -> row.put("subscription_id", "reassigned");
+            case "blank-receipt-target" -> health.put("subscriptionId", " ");
             case "missing-completion" -> row.remove("completed_at");
             default -> { }
         }
@@ -451,14 +454,52 @@ class DeliveryRepositoryTest {
         String wrongStatus = objectMapper.writeValueAsString(delivery);
         delivery.setStatus(DeliveryStatus.RETRYING);
         String valid = objectMapper.writeValueAsString(delivery);
-        var changed = (com.fasterxml.jackson.databind.node.ObjectNode)objectMapper.readTree(valid);
-        changed.put("subscription_id", "new");
-        when(jedis.get("delivery:del")).thenReturn(missingDeadline, changed.toString(), wrongStatus, valid);
+        var blankTarget = (com.fasterxml.jackson.databind.node.ObjectNode)objectMapper.readTree(valid);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)blankTarget.get("_retry_commit")).put("subscriptionId", "");
+        when(jedis.get("delivery:del")).thenReturn(missingDeadline, blankTarget.toString(), wrongStatus, valid);
         for (int i = 0; i < 3; i++) {
             assertThatThrownBy(() -> repository.findById("del")).isInstanceOfSatisfying(CorruptDeliveryRecordException.class,
                     error -> assertThat(error.snapshot()).isNotEmpty());
         }
         assertThat(repository.findById("del").getCheckpointSnapshot()).isEqualTo(valid);
+    }
+
+    @Test
+    void retryCheckpointForAPreviousTargetIsIgnoredInsteadOfQuarantined() throws Exception {
+        var delivery = Delivery.builder().deliveryId("del").subscriptionId("sub").eventId("evt")
+                .status(DeliveryStatus.RETRYING).attemptedAt(Instant.EPOCH)
+                .nextRetryAt(Instant.EPOCH.plusSeconds(1)).build();
+        delivery.setRetryCommit(new Delivery.RetryCommit("sub", "tenant", 1, null));
+        var retargeted = (com.fasterxml.jackson.databind.node.ObjectNode)objectMapper.valueToTree(delivery);
+        retargeted.put("subscription_id", "new");
+        when(jedis.get("delivery:del")).thenReturn(retargeted.toString());
+
+        Delivery loaded = repository.findById("del");
+        assertThat(loaded.getSubscriptionId()).isEqualTo("new");
+        assertThat(loaded.getRetryCommit()).isNull();
+        // No receipt means no compare-and-set snapshot: the next owned write drops the stale field.
+        assertThat(loaded.getCheckpointSnapshot()).isNull();
+        assertThat(objectMapper.writeValueAsString(loaded)).doesNotContain("_retry_commit");
+    }
+
+    @Test
+    void checkpointsAreWrittenOnlyWhileTheStoredRowHoldsThePreSendAttemptCount() {
+        var claim = new ClaimedDelivery("del", "owner");
+        var delivery = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING)
+                .attempts(3).nextRetryAt(Instant.EPOCH).build();
+        var receipt = new Delivery.RetryCommit("sub", "tenant", 5, Instant.EPOCH);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-8L, 1L);
+
+        // -8: the earlier commit already applied, so no stale receipt is written over it.
+        assertThat(repository.checkpointRetry(delivery, claim, receipt)).isFalse();
+        assertThat(repository.checkpointRetry(delivery, claim, receipt)).isTrue();
+        verify(jedis, times(2)).eval(argThat((String script) -> script.contains("tonumber(decoded.attempts)")), anyList(),
+                argThat((java.util.List<String> args) -> args.size() == 5 && args.get(3).equals("2") && args.get(4).isEmpty()));
+
+        // A first attempt expects a stored count of zero (null attempts in the row).
+        delivery.setAttempts(null);
+        repository.checkpointRetry(delivery, claim, receipt);
+        verify(jedis).eval(anyString(), anyList(), argThat((java.util.List<String> args) -> args.size() == 5 && args.get(3).equals("0")));
     }
 
     @Test

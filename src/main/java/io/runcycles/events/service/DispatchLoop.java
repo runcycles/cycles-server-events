@@ -7,6 +7,7 @@ import io.runcycles.events.repository.DeliveryQueueRepository;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
 import io.runcycles.events.repository.DeliveryRepository.CorruptDeliveryRecordException;
 import io.runcycles.events.repository.DeliveryQueueRepository.NoClaim;
+import io.runcycles.events.repository.DeliveryQueueRepository.QuarantineOutcome;
 import io.runcycles.events.repository.DeliveryQueueRepository.TenantPosition;
 import io.runcycles.events.service.DeliveryHandler.RecoverableDeliveryException;
 import io.runcycles.events.repository.EventRepository.CorruptEventRecordException;
@@ -95,7 +96,7 @@ public class DispatchLoop {
                     try {
                         return queueRepository.enqueueForSend(claim, deliveryHandler.routingTenant(claim));
                     } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
-                        quarantine(claim, corrupt);
+                        quarantine(claim, corrupt, () -> queueRepository.returnAdmissionToFront(claim));
                     } catch (RuntimeException unavailable) {
                         try {
                             queueRepository.returnAdmissionToFront(claim);
@@ -125,7 +126,7 @@ public class DispatchLoop {
         try {
             position = deliveryHandler.handle(claim);
         } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
-            quarantine(claim, corrupt);
+            quarantine(claim, corrupt, () -> queueRepository.deferOwned(claim));
             return;
         } catch (RecoverableDeliveryException unavailable) {
             if (queueRepository.deferOwned(claim)) {
@@ -143,16 +144,23 @@ public class DispatchLoop {
         }
     }
 
-    private void quarantine(ClaimedDelivery claim, RuntimeException corrupt) {
+    private void quarantine(ClaimedDelivery claim, RuntimeException corrupt, Runnable reread) {
         String eventId = corrupt instanceof CorruptEventRecordException event ? event.eventId() : null;
         String snapshot = corrupt instanceof CorruptDeliveryRecordException delivery ? delivery.snapshot() : null;
-        boolean quarantined = snapshot == null
-                ? queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId)
-                : queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId, snapshot);
-        if (quarantined) {
+        QuarantineOutcome outcome = snapshot == null
+                ? (queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId)
+                        ? QuarantineOutcome.QUARANTINED : QuarantineOutcome.NOT_RESOLVED)
+                : queueRepository.quarantineOwned(claim, System.currentTimeMillis(), eventId, snapshot);
+        if (outcome == QuarantineOutcome.QUARANTINED) {
             metrics.recordDeliveryDeadLettered(eventId == null ? "corrupt_record" : "corrupt_event");
             LOG.error("Corrupt webhook delivery quarantined: delivery_id={} failed_queue={} reason={}",
                     safe(claim.deliveryId()), DeliveryQueueRepository.FAILED_KEY, safe(corrupt.getMessage()));
+        } else if (outcome == QuarantineOutcome.SNAPSHOT_CHANGED) {
+            // The row was rewritten after it was judged corrupt. Reread it now rather than
+            // leaving the claim in processing until stale-claim recovery.
+            LOG.warn("Webhook delivery changed before quarantine; returning it for another read: delivery_id={} claim_token={}",
+                    safe(claim.deliveryId()), safe(claim.claimToken()));
+            reread.run();
         } else {
             LOG.warn("Webhook delivery quarantine left to the responsible send or current claim owner: delivery_id={} claim_token={}",
                     safe(claim.deliveryId()), safe(claim.claimToken()));

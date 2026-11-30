@@ -165,7 +165,7 @@ public class SubscriptionRepository {
         if (subscriptionId == null || subscriptionId.isBlank() || failedDelivery == null
                 || failedDelivery.getDeliveryId() == null || failedDelivery.getDeliveryId().isBlank()
                 || failedDelivery.getStatus() != DeliveryStatus.FAILED
-                || !subscriptionId.equals(failedDelivery.getSubscriptionId())
+                || !finalizesSubscription(subscriptionId, failedDelivery)
                 || !validClaimFor(claim, failedDelivery.getDeliveryId())
                 || occurredAt == null || defaultDisableAfter <= 0
                 || disableEventTask == null || deliveryFailedEventTask == null) {
@@ -277,7 +277,7 @@ public class SubscriptionRepository {
                 || successfulDelivery.getDeliveryId() == null
                 || successfulDelivery.getDeliveryId().isBlank()
                 || successfulDelivery.getStatus() != DeliveryStatus.SUCCESS
-                || !subscriptionId.equals(successfulDelivery.getSubscriptionId())
+                || !finalizesSubscription(subscriptionId, successfulDelivery)
                 || !validClaimFor(claim, successfulDelivery.getDeliveryId())
                 || occurredAt == null) {
             throw new IllegalArgumentException("successful delivery transaction inputs are required");
@@ -412,15 +412,25 @@ public class SubscriptionRepository {
             throw new IllegalStateException("webhook delivery has an unknown status", invalidStatus);
         }
         if (result.getTerminalHealth() != null) {
-            if (status != result.getStatus() || !result.getTerminalHealth().subscriptionId().equals(result.getSubscriptionId())
+            if (status != result.getStatus()
                     || !result.getTerminalHealth().equals(objectMapper.treeToValue(node.get("_terminal_health"), Delivery.TerminalHealth.class))
                     || !result.getCompletedAt().equals(readTimestamp(objectMapper, node.get("completed_at")))) return false;
+            // The receipt records a response already received from its own subscription. A later
+            // retarget of the row cannot undo that send, so recovery finalizes it without the fence.
+            return true;
         } else if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
         String expected = claim.commitTarget();
         if (!expected.isEmpty() && !expected.equals(node.path("subscription_id").textValue())) {
             throw new DeliveryQueueRepository.DeliveryTargetChangedException();
         }
         return true;
+    }
+
+    /** A recovered receipt finalizes the subscription it names, even after the row was retargeted. */
+    private static boolean finalizesSubscription(String subscriptionId, Delivery delivery) {
+        if (subscriptionId.equals(delivery.getSubscriptionId())) return true;
+        var receipt = delivery.getTerminalHealth();
+        return receipt != null && subscriptionId.equals(receipt.subscriptionId());
     }
 
     private static boolean validClaimFor(ClaimedDelivery claim, String deliveryId) {

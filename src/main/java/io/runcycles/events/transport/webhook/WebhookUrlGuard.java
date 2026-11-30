@@ -274,28 +274,70 @@ public class WebhookUrlGuard {
 
     // The rule authority may contain wildcards, so URI.getHost() cannot parse it directly.
     private static final Pattern RULE_AUTHORITY = Pattern.compile("(\\[[0-9a-fA-F:.]+\\]|[^:@\\[\\]]+)(?::([0-9*]+))?");
+    private static final Pattern RULE_SCHEME = Pattern.compile("^([A-Za-z][A-Za-z0-9+.-]*|\\*)://");
 
+    /**
+     * Admin-compatible allowlist glob, evaluated per URL component so a wildcard
+     * can never move the effective host. The host is compared in its ASCII
+     * (punycode) form; a host {@code *} matches within the host only. A path
+     * {@code *} matches across path segments, and a pattern whose path ends in
+     * {@code *} without its own query or fragment also accepts any query and
+     * fragment, as admin's whole-URL glob does. A pattern without a scheme, or
+     * with {@code *://}, matches either web scheme.
+     */
     boolean matchesGlob(String url, String pattern) {
-        if (pattern == null) return false;
+        if (pattern == null || pattern.isBlank()) return false;
         try {
             var target = okhttp3.HttpUrl.get(url).uri();
-            URI rule = URI.create(pattern);
-            if (rule.getRawAuthority() == null || target.getRawUserInfo() != null
-                    || !target.getScheme().equalsIgnoreCase(rule.getScheme())) return false;
+            if (target.getRawUserInfo() != null) return false;
+            var scheme = RULE_SCHEME.matcher(pattern);
+            String remainder = pattern;
+            if (scheme.find()) {
+                String ruleScheme = scheme.group(1);
+                if (!"*".equals(ruleScheme) && !target.getScheme().equalsIgnoreCase(ruleScheme)) return false;
+                remainder = pattern.substring(scheme.end());
+            }
+            URI rule = URI.create(target.getScheme() + "://" + remainder);
+            if (rule.getRawAuthority() == null) return false;
             var authority = RULE_AUTHORITY.matcher(rule.getRawAuthority());
             if (!authority.matches()) return false;
-            String hostPattern = authority.group(1).toLowerCase(java.util.Locale.ROOT);
+            String hostPattern = asciiHostPattern(authority.group(1));
             int defaultPort = okhttp3.HttpUrl.defaultPort(target.getScheme());
             int port = target.getPort() == -1 ? defaultPort : target.getPort();
             String portPattern = authority.group(2) == null ? Integer.toString(defaultPort) : authority.group(2);
             String path = rule.getRawPath().isEmpty() ? "/" : rule.getRawPath();
-            return glob(target.getHost(), hostPattern, ".*") && glob(Integer.toString(port), portPattern, "[0-9]*")
-                    && glob(target.getRawPath(), path, "[^/]*")
-                    && glob(target.getRawQuery(), rule.getRawQuery(), ".*")
-                    && glob(target.getRawFragment(), rule.getRawFragment(), ".*");
+            // Admin's "https://host/*" also accepts "?query" and "#fragment" after the path.
+            boolean openTail = path.endsWith("*");
+            String queryPattern = rule.getRawQuery() == null && openTail ? "*" : rule.getRawQuery();
+            String fragmentPattern = rule.getRawFragment() == null && openTail ? "*" : rule.getRawFragment();
+            return glob(target.getHost(), hostPattern, "[^/@:?#]*")
+                    && glob(Integer.toString(port), portPattern, "[0-9]*")
+                    && glob(target.getRawPath(), path, ".*")
+                    && optionalGlob(target.getRawQuery(), queryPattern)
+                    && optionalGlob(target.getRawFragment(), fragmentPattern);
         } catch (IllegalArgumentException malformed) {
             return false;
         }
+    }
+
+    /** Lowercase and punycode each literal label; wildcard labels stay as written. */
+    private static String asciiHostPattern(String host) {
+        if (host.startsWith("[")) return host.toLowerCase(java.util.Locale.ROOT);
+        String[] labels = host.split("\\.", -1);
+        for (int i = 0; i < labels.length; i++) {
+            String label = labels[i];
+            if (!label.contains("*") && !label.isEmpty()) {
+                label = java.net.IDN.toASCII(label, java.net.IDN.ALLOW_UNASSIGNED);
+            }
+            labels[i] = label.toLowerCase(java.util.Locale.ROOT);
+        }
+        return String.join(".", labels);
+    }
+
+    /** A {@code *} query/fragment rule also accepts a URL that has none. */
+    private static boolean optionalGlob(String value, String pattern) {
+        if ("*".equals(pattern)) return true;
+        return glob(value, pattern, ".*");
     }
 
     private static boolean glob(String value, String pattern, String wildcard) {

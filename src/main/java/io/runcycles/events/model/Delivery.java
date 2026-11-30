@@ -9,7 +9,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 import lombok.With;
 
 import java.time.Instant;
@@ -114,7 +116,10 @@ public class Delivery {
     public record RetryCommit(String subscriptionId, String tenantId, int maxRetries, Instant dispatchedAt) {}
 
     // Keep the exact stored bytes for a compare-and-set when reconciling an existing receipt.
+    // Excluded from toString/equals so logs never dump the raw stored row.
     @JsonIgnore
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
     private String checkpointSnapshot;
 
     public record TerminalHealth(String subscriptionId, String tenantId, Instant dispatchedAt,
@@ -130,11 +135,16 @@ public class Delivery {
                     failed == null ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
         }
 
+        /**
+         * The receipt names the subscription that was actually contacted. A row
+         * retargeted after the send still carries a valid receipt for that
+         * subscription, so the current subscription_id is not compared here.
+         */
         public boolean matches(Delivery delivery) {
             // Older receipts encode their outcome solely through the mandatory failure tasks.
             DeliveryStatus taskOutcome = failed == null ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED;
             return (outcome == null || outcome == taskOutcome) && delivery.getStatus() == taskOutcome
-                    && delivery.getCompletedAt() != null && delivery.getSubscriptionId().equals(subscriptionId)
+                    && delivery.getCompletedAt() != null && subscriptionId != null && !subscriptionId.isBlank()
                     && (failed == null) == (disabled == null) && (!failureStaged || failed != null);
         }
     }

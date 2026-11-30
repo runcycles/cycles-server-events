@@ -228,6 +228,19 @@ class DeliveryQueueRepositoryTest {
     }
 
     @Test
+    void snapshotQuarantineDistinguishesAChangedRowFromALostClaim() {
+        ClaimedDelivery claim = new ClaimedDelivery("del-1", "claim-1");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, -1L, 0L);
+
+        assertThat(repository.quarantineOwned(claim, 1L, null, "raw"))
+                .isEqualTo(DeliveryQueueRepository.QuarantineOutcome.QUARANTINED);
+        assertThat(repository.quarantineOwned(claim, 1L, null, "raw"))
+                .isEqualTo(DeliveryQueueRepository.QuarantineOutcome.SNAPSHOT_CHANGED);
+        assertThat(repository.quarantineOwned(claim, 1L, null, "raw"))
+                .isEqualTo(DeliveryQueueRepository.QuarantineOutcome.NOT_RESOLVED);
+    }
+
+    @Test
     void corruptEventQuarantineIncludesTheEventId() {
         var claim = new ClaimedDelivery("del", "owner");
         when(jedis.eval(anyString(), anyList(),

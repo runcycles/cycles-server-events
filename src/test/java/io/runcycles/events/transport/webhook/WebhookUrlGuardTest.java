@@ -405,7 +405,7 @@ class WebhookUrlGuardTest {
         assertThat(guard.matchesGlob("https://[2001:db8::1]/", "https://[2001:db8::1]/*")).isTrue();
         assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test:invalid/")).isFalse();
         assertThat(guard.matchesGlob("https://elsewhere.test/hooks/item", rule)).isFalse();
-        assertThat(guard.matchesGlob("https://api.example.test/hooks/nested/item", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://api.example.test/hooks/nested/item", rule)).isTrue();
         assertThat(guard.matchesGlob("https://api.example.test/other", rule)).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/hooks/item", "invalid")).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/", null)).isFalse();
@@ -425,5 +425,45 @@ class WebhookUrlGuardTest {
         assertThat(guard.matchesGlob("https://a.exampleXcom/x", "https://*.example.com/*")).isFalse();
         // regex metacharacters in the pattern are inert
         assertThat(guard.matchesGlob("https://e.com/a+b", "https://e.com/a+b")).isTrue();
+    }
+
+    @Test
+    void adminCompatiblePatternsAcceptNestedPathsQueriesAndFragments() {
+        String rule = "https://*.example.com/*";
+        assertThat(guard.matchesGlob("https://hooks.example.com/v1/events", rule)).isTrue();
+        assertThat(guard.matchesGlob("https://a.example.com/hook?token=1", rule)).isTrue();
+        assertThat(guard.matchesGlob("https://a.example.com/hook#frag", rule)).isTrue();
+        assertThat(guard.matchesGlob("https://hooks.slack.com/services/T/B/X", "https://hooks.slack.com/services/*")).isTrue();
+        // Without a trailing wildcard the query and fragment stay exact.
+        assertThat(guard.matchesGlob("https://a.example.com/hook?token=1", "https://a.example.com/hook")).isFalse();
+        assertThat(guard.matchesGlob("https://a.example.com/hook#frag", "https://a.example.com/hook")).isFalse();
+    }
+
+    @Test
+    void wildcardsNeverMoveTheEffectiveHost() {
+        String rule = "https://*.example.com/*";
+        assertThat(guard.matchesGlob("https://attacker.net/a.example.com/x", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://attacker.net/?.example.com/x", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://a.example.com.attacker.net/x", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://a.example.com@attacker.net/x", rule)).isFalse();
+        assertThat(guard.matchesGlob("https://attacker.net/x#.example.com/", rule)).isFalse();
+    }
+
+    @Test
+    void schemelessAndWildcardSchemePatternsMatchEitherWebScheme() {
+        assertThat(guard.matchesGlob("https://a.example.com/x", "*.example.com/*")).isTrue();
+        assertThat(guard.matchesGlob("http://a.example.com/x", "*.example.com/*")).isTrue();
+        assertThat(guard.matchesGlob("https://a.example.com/x", "*://*.example.com/*")).isTrue();
+        assertThat(guard.matchesGlob("https://attacker.net/a.example.com/x", "*.example.com/*")).isFalse();
+        assertThat(guard.matchesGlob("https://a.example.com/x", "ftp://*.example.com/*")).isFalse();
+        assertThat(guard.matchesGlob("https://a.example.com/x", " ")).isFalse();
+    }
+
+    @Test
+    void unicodeRuleHostsMatchPunycodeTargets() {
+        assertThat(guard.matchesGlob("https://hooks.bücher.de/x", "https://*.bücher.de/*")).isTrue();
+        assertThat(guard.matchesGlob("https://hooks.xn--bcher-kva.de/x", "https://hooks.BÜCHER.de/*")).isTrue();
+        assertThat(guard.matchesGlob("https://hooks.other.de/x", "https://*.bücher.de/*")).isFalse();
+        assertThat(guard.matchesGlob("https://hooks.bücher.de/x", "https://[2001:db8::1]/*")).isFalse();
     }
 }
