@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## Upgrade compatibility and admission recovery
+
+Inherited send-lane heads bind to their stored subscription as their tenant FIFO advances. A timed pre-HTTP deferral retains the inherited head and its subscription reservation. A retry that already leads the older tenant ordering queue resumes in its own send lane. The rollback procedure clears the ready migration counter after the stopped fleet has drained.
+
+Redis regressions cover inherited followers, pre-HTTP retries with a parked successor, rollback and re-upgrade, repeated admission failure, and a missing admission-list entry with an outstanding retry. Admission grants one fast retry across replicas before stale recovery takes over. An acknowledgement for a missing admission-list entry clears the matching generation’s owner and timestamp.
+
+The governance YAML requires a string tenant_id on Event and assigns system events to __system__. Its webhook scoping rules limit concrete subscriptions to their tenant. The send-time ownership check rejects mismatches before HTTP.
+
 ## 2026-11-30 — In-flight target changes and Redis send recovery
 
 A webhook response can arrive after the delivery’s subscription changes. The retry and terminal writes now compare the admitted target with the stored row. On a mismatch, the worker returns the delivery to ingress under its original claim token. Redis tests change the target inside the transport call for success, retry and permanent failure, and verify that the new row survives and enters its destination queue.

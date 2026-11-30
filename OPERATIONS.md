@@ -442,7 +442,7 @@ Contributions of a packaged dashboard JSON are welcome.
 
 For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starting upgraded replicas. The new workers route the existing producer queue into durable tenant send queues. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
 
-Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `EVALSHA` and `EVAL` for ready polling, `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
 The worker uses `dispatch:send:overflow:{fifoKey}` for arrivals during tenant or subscription list repair. The worker ACL needs `RENAME` to promote this list after the restored list drains. Workers upgrading with active subscription queues from PR #189 builds through `27e0a4c` also need temporary access to `dispatch:overflow:dispatch:send:order:subscription:*` to adopt those queues. Restore any tenant lists under repair before switching from those builds so their original positions are available to the new lane index. Draining the previous build before switching also completes the migration.
 
@@ -458,11 +458,17 @@ When repairing the ready queue, restore `dispatch:send:ready`, its membership se
 2. Run the following read-only check against the dispatch Redis database. Its single result includes queued, in-flight, deferred, staged and parked work.
 
    ```sh
-   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members dispatch:send:members dispatch:send:ready dispatch:send:ready:members dispatch:send:lanes dispatch:send:readmitting dispatch:sending dispatch:sending:subscriptions dispatch:sending:subscriptions:in-use
+   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:processing:claimed_at dispatch:processing:claim_owner dispatch:retry dispatch:recovery:staged dispatch:ordering:members dispatch:send:members dispatch:send:ready dispatch:send:ready:members dispatch:send:lanes dispatch:send:readmitting dispatch:sending dispatch:sending:claimed_at dispatch:sending:claim_owner dispatch:sending:subscriptions dispatch:sending:subscriptions:in-use
    ```
 
 3. Wait for `0`, then stop all upgraded workers and repeat the check while producers are still paused. If the result is positive, resume upgraded workers and continue draining. An older worker cannot wake a parked delivery.
-4. Once the stopped fleet also reports `0`, start the older workers and resume producers.
+4. Once the stopped fleet also reports `0`, remove the migration counter from the same Redis database before starting the older workers.
+
+   ```sh
+   redis-cli DEL dispatch:send:ready:legacy-remaining
+   ```
+
+   Older workers can now populate the ready list. On the next upgrade the first upgraded worker counts the inherited entries again. Start the older workers and resume producers.
 
 ### Symptom: Redis unavailable
 
@@ -518,7 +524,7 @@ attempts have stopped.
    honors configured ranges plus the unspecified-address check.
 3. Affected deliveries move to `dispatch:retry` for the recovery idle window.
    If Redis was unavailable during that handoff, check `dispatch:processing` for
-   claims awaiting recovery. The worker resumes delivery automatically. Once the event tenant is known, inspect the head with `LINDEX dispatch:ordering:tenant:{tenantId} 0`. A deferred head holds subsequent deliveries for that tenant until its first HTTP attempt begins sending the body, receives a response, or reaches a terminal state. On a transient tenant lookup or handoff failure, the worker returns its claim to the front of `dispatch:pending` and backs off before polling again. A crash or a failed return leaves the claim in `dispatch:processing` for stale recovery.
+   claims awaiting recovery. The worker resumes delivery automatically. Once the event tenant is known, inspect the head with `LINDEX dispatch:ordering:tenant:{tenantId} 0`. A deferred head holds subsequent deliveries for that tenant until its first HTTP attempt begins sending the body, receives a response, or reaches a terminal state. On a tenant lookup or handoff failure, the fleet allows one fast retry at the front of `dispatch:pending` per delivery per recovery window. A second failure within that window leaves the owned claim in `dispatch:processing` for stale recovery. Other replicas continue sending deliveries already admitted.
 
 ### Symptom: corrupt delivery in the quarantine
 

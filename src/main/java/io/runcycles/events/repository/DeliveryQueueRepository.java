@@ -26,6 +26,7 @@ public class DeliveryQueueRepository {
     static final String PROCESSING_KEY = "dispatch:processing";
     static final String PROCESSING_CLAIMED_AT_KEY = "dispatch:processing:claimed_at";
     static final String PROCESSING_CLAIM_OWNER_KEY = "dispatch:processing:claim_owner";
+    private static final String ADMISSION_RETRY_KEY = "dispatch:ordering:admission-retry";
     static final String RETRY_KEY = "dispatch:retry";
     public static final String FAILED_KEY = "dispatch:failed";
     static final String ORDERING_LOCK_KEY = "dispatch:ordering:lock";
@@ -93,6 +94,7 @@ public class DeliveryQueueRepository {
             end
             local function retired_delivery(index, members, sending, id)
               if redis.call('HEXISTS', index, 'order:' .. id) == 1
+                 or redis.call('HEXISTS', index, 'unbound:' .. id) == 1
                  or redis.call('HEXISTS', index, 'delivery:' .. id) == 1
                  or redis.call('HEXISTS', index, 'resume:' .. id) == 1
                  or (redis.call('EXISTS', index) == 0 and redis.call('EXISTS', index .. ':in-use') == 1)
@@ -165,9 +167,15 @@ public class DeliveryQueueRepository {
             -- The producer admits replays chronologically. Record both tenant heads
             -- and followers here, before scheduling can reorder different tenants.
             local function register_order(index, id)
-              if redis.call('HEXISTS', index, 'order:' .. id) == 1 then return end
+              if redis.call('HEXISTS', index, 'order:' .. id) == 1
+                 or redis.call('HEXISTS', index, 'unbound:' .. id) == 1 then return end
               local sub = delivery_subscription(id)
-              if not sub then return end
+              if not sub then
+                -- A row repaired after a modern admission must join its new destination at the tail.
+                redis.call('HSET', index, 'unbound:' .. id, '1')
+                redis.call('SET', index .. ':in-use', '1', 'NX')
+                return
+              end
               local fifo = 'dispatch:send:order:' .. sub
               append_fifo(index, fifo, id)
               redis.call('HSET', index, 'order:' .. id, fifo)
@@ -237,7 +245,12 @@ public class DeliveryQueueRepository {
             end
             local function advance_order(index, ready, members, id)
               local fifo, next_id = next_in_order(index, id)
-              if not fifo then return end
+              if not fifo then
+                if redis.call('HDEL', index, 'unbound:' .. id) == 1 and redis.call('HLEN', index) == 0 then
+                  redis.call('DEL', index .. ':in-use')
+                end
+                return
+              end
               if next_id then
                 local lane = redis.call('HGET', members, next_id)
                 if not lane or redis.call('TYPE', lane).ok ~= 'list' or redis.call('LINDEX', lane, 0) == next_id then
@@ -252,6 +265,9 @@ public class DeliveryQueueRepository {
               local fifo = redis.call('HGET', index, 'order:' .. id)
               local ordered = fifo and string.sub(fifo, #'dispatch:send:order:' + 1)
               local sub = redis.call('HGET', index, 'delivery:' .. id) or ordered
+              -- Old physical tenant heads and retained native retries have no modern order entry.
+              -- Reserve their stored target in place, even after the inherited ready tail drains.
+              if not sub and redis.call('HEXISTS', index, 'unbound:' .. id) == 0 then sub = delivery_subscription(id) end
               -- An older worker could reserve a changed target before advancing the old
               -- FIFO. Finish that reservation through readmission before allowing HTTP.
               return sub, not ordered or ordered == sub
@@ -277,14 +293,22 @@ public class DeliveryQueueRepository {
                  and not redis.call('LPOS', ready, id) then return offer(index, ready, id) end
               return 0
             end
-            local function release(index, ready, sub, id)
+            local function release(index, ready, sub, id, successor)
               if not sub then return end
               local queue = wait_key(sub)
-              local next_id = redis.call('LINDEX', queue, 0)
+              local parked = redis.call('LINDEX', queue, 0)
+              local next_id = parked
+              -- Inherited tenant followers were queued before modern admissions. Hand the
+              -- reservation directly to a same-target follower ahead of a modern waiter.
+              if parked and successor and redis.call('HEXISTS', index, 'order:' .. parked) == 1
+                 and redis.call('HEXISTS', index, 'order:' .. successor) == 0
+                 and redis.call('HEXISTS', index, 'delivery:' .. successor) == 0
+                 and admitted_subscription(index, successor) == sub then next_id = successor end
               if next_id then
                 publish_ready(ready, next_id)
                 redis.call('HSET', index, sub, next_id)
-                pop_head(index, queue)
+                if next_id == parked then pop_head(index, queue)
+                else redis.call('HSET', index, 'delivery:' .. next_id, sub) end
               else redis.call('HDEL', index, sub) end
               if next_id and redis.call('EXISTS', queue) == 1 then
                 redis.call('HSET', index, 'wait-owner:' .. sub, next_id)
@@ -327,12 +351,18 @@ public class DeliveryQueueRepository {
             end
             local function finish_send(lane, successor, members, ready, id, subscriptions, retain_order)
               if not lane then return end
-              if retain_order and redis.call('HEXISTS', subscriptions, 'order:' .. id) == 1 then
+              -- An inherited send has only its physical FIFO and subscription reservation.
+              -- Keep both through a timed pre-HTTP deferral. Due ingress republishes the same head.
+              local ordered = redis.call('HEXISTS', subscriptions, 'order:' .. id) == 1
+              if retain_order and not ordered
+                 and redis.call('HEXISTS', subscriptions, 'delivery:' .. id) == 1
+                 and redis.call('ZSCORE', 'dispatch:retry', id) then return end
+              if retain_order and ordered then
                 redis.call('HSET', subscriptions, 'resume:' .. id, '1')
               else
                 advance_order(subscriptions, ready, members, id)
               end
-              release(subscriptions, ready, redis.call('HGET', subscriptions, 'delivery:' .. id), id)
+              release(subscriptions, ready, redis.call('HGET', subscriptions, 'delivery:' .. id), id, not ordered and successor)
               if successor then offer(subscriptions, ready, successor) end
               pop_head(lane_index, lane)
               redis.call('HDEL', members, id)
@@ -407,7 +437,13 @@ public class DeliveryQueueRepository {
 
     private static final String ACK_PROCESSING_LUA = FINISH_SEND_LUA + ADVANCE_TENANT_HEAD_LUA + """
             if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2] then return 0 end
-            if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+            if not redis.call('LPOS', KEYS[1], ARGV[1]) then
+              if ARGV[4] ~= 'SEND' then
+                redis.call('ZREM', KEYS[2], ARGV[1])
+                redis.call('HDEL', KEYS[3], ARGV[1])
+              end
+              return 0
+            end
             local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1], KEYS[8])
             redis.call('ZSCORE', KEYS[2], ARGV[1])
             if ARGV[4] ~= 'SEND' then redis.call('SREM', 'dispatch:send:readmitting', ARGV[1]) end
@@ -760,18 +796,20 @@ public class DeliveryQueueRepository {
         }
     }
 
-    /** Restore the oldest admission for the next poll, provided this generation still owns it. */
+    /** Allow one immediate retry across replicas, then leave a persistent failure to stale recovery. */
     public boolean returnAdmissionToFront(ClaimedDelivery claim) {
         try (Jedis jedis = jedisPool.getResource()) {
             Object moved = jedis.eval("""
                     if redis.call('HGET', KEYS[3], ARGV[1]) ~= ARGV[2]
                        or redis.call('LINDEX', KEYS[1], -1) ~= ARGV[1] then return 0 end
+                    if redis.call('GET', KEYS[5]) == ARGV[1] then return 0 end
+                    redis.call('SET', KEYS[5], ARGV[1], 'PX', ARGV[3])
                     redis.call('ZREM', KEYS[2], ARGV[1])
                     redis.call('LMOVE', KEYS[1], KEYS[4], 'RIGHT', 'RIGHT')
                     redis.call('HDEL', KEYS[3], ARGV[1])
                     return 1
-                    """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY, PENDING_KEY),
-                    List.of(claim.deliveryId(), claim.claimToken()));
+                    """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY, PENDING_KEY, ADMISSION_RETRY_KEY),
+                    List.of(claim.deliveryId(), claim.claimToken(), Long.toString(recoveryIdleMs)));
             return Long.valueOf(1L).equals(moved);
         }
     }
@@ -800,12 +838,13 @@ public class DeliveryQueueRepository {
                       else
                         -- A deferred first attempt already holds its place in both ordering
                         -- FIFOs. Resume it without queuing behind its own blocked successor.
-                        if redis.call('HEXISTS', KEYS[8], 'resume:' .. id) == 1 then
+                        local retained = redis.call('HEXISTS', KEYS[10], id) == 1
+                        if retained or redis.call('HEXISTS', KEYS[8], 'resume:' .. id) == 1 then
                           lane = 'dispatch:send:resume:' .. id
                         else
                           lane = KEYS[5]
                         end
-                        if redis.call('HEXISTS', KEYS[10], id) == 0 then register_order(KEYS[8], id) end
+                        if not retained then register_order(KEYS[8], id) end
                         local head = append_fifo(lane_index, lane, id)
                         redis.call('HSET', KEYS[4], id, lane)
                         if head then
@@ -848,7 +887,6 @@ public class DeliveryQueueRepository {
                     -- Claim the admitted target. The handler compares it with the current
                     -- delivery and sends changes through ingress to join both destination FIFOs.
                     local sub, consistent = admitted_subscription(KEYS[5], id)
-                    if not sub and legacy > 0 then sub = delivery_subscription(id) end
                     local reserved = reserve(KEYS[5], KEYS[1], sub, id)
                     if reserved == nil then
                       redis.call('ZADD', KEYS[3], ARGV[2], id)
