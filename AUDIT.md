@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Release preparation for 0.1.25.29
+
+The Maven revision, version example, and load-test image default are aligned at 0.1.25.29. The release includes PR #191. The retry, tracing, and evidence verification results are recorded below.
+
 ## 2026-11-30 — Retry persistence, subscription health, and protocol review
 
 - An unavailable subscription health update can no longer discard a dispatched retry. The worker reloads a conflicting subscription snapshot once, then commits the delivery attempt, schedule, and claim transition under the original owner and target checks. Redis regressions exercise a malformed or mistyped subscription after HTTP, concurrent admin edits, and subscription ACL restrictions.

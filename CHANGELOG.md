@@ -20,6 +20,13 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.29] — 2026-11-30
+
+- Webhook workers now persist a dispatched retry's attempt count and deadline even when they cannot update the subscription's `last_triggered_at`. Repeated HTTP failures can reach the configured retry limit.
+- Subscription health timestamps more than five minutes ahead of the worker clock are corrected on the next write to that field. A tenant-owned delivery with a missing source `tenant_id` records a specific failure reason before HTTP.
+- Operators can see when a changed delivery target loses its queue claim. The `cycles_webhook_delivery_retargeted_result_total` counter records responses discarded after a target change, including acknowledgements from the old endpoint.
+- Webhooks with a missing or invalid source trace ID carry the same valid trace ID in both headers and the signed payload. The evidence worker rejects records with duplicate JSON properties or extra top-level values before signing. The bundled evidence contract is now 0.2.2.
+
 ## [0.1.25.28] — 2026-11-30
 
 - Workers send webhooks for independent tenants concurrently. `DISPATCH_SEND_CONCURRENCY` defaults to four sends per replica. Workers preserve first-attempt order within a tenant and serialize sends to a shared subscription across replicas.
