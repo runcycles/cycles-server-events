@@ -212,6 +212,117 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void duplicateAdmissionAndReadyReplayCannotReplaceALiveOwnerDuringRepair() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String unavailable : List.of("dispatch:sending", "dispatch:sending:claim_owner")) {
+                jedis.lpush("dispatch:pending", "head");
+                queue.enqueueForSend(queue.claimPending(1), "tenant");
+                var head = queue.claimReady();
+                jedis.rename(unavailable, "repairing");
+                jedis.lpush("dispatch:pending", "head");
+                assertThat(queue.enqueueForSend(queue.claimPending(1), "tenant")).isFalse();
+                jedis.lpush("dispatch:send:ready", "head");
+                assertThat(queue.claimReady()).isNull();
+                jedis.rename("repairing", unavailable);
+                assertThat(jedis.hget(head.ownerKey(), "head")).isEqualTo(head.claimToken());
+                assertThat(queue.ack(head)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void soleReservationSurvivesIndexRepairEvenAfterTheRowExpires() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            jedis.set("delivery:only", "{\"subscription_id\":\"shared\"}");
+            jedis.lpush("dispatch:pending", "only");
+            queue.enqueueForSend(queue.claimPending(1), "a");
+            var head = queue.claimReady();
+            jedis.del("delivery:only");
+            String index = DeliveryQueueRepository.SEND_SUBSCRIPTIONS;
+            jedis.rename(index, "repairing");
+            assertThatThrownBy(() -> queue.ack(head)).isInstanceOf(JedisDataException.class);
+            jedis.set("delivery:next", "{\"subscription_id\":\"shared\"}");
+            jedis.lpush("dispatch:pending", "next");
+            var admission = queue.claimPending(1);
+            assertThatThrownBy(() -> queue.enqueueForSend(admission, "b")).isInstanceOf(JedisDataException.class);
+            assertThat(jedis.hget(head.ownerKey(), "only")).isEqualTo(head.claimToken());
+            jedis.rename("repairing", index);
+            assertThat(queue.enqueueForSend(admission, "b")).isFalse();
+            assertThat(queue.ack(head)).isTrue();
+            var next = queue.claimReady();
+            assertThat(next.deliveryId()).isEqualTo("next");
+            assertThat(queue.ack(next)).isTrue();
+            assertThat(jedis.exists(index, index + ":in-use", "dispatch:send:ready:members")).isZero();
+        }
+    }
+
+    @Test
+    void lateReadyReplayCannotReserveACompletedDelivery() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            for (String id : List.of("finished", "next")) {
+                jedis.set("delivery:" + id, "{\"subscription_id\":\"shared\"}");
+                jedis.lpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), id);
+            }
+            var first = queue.claimReady();
+            jedis.lpush("dispatch:send:ready", "finished");
+            assertThat(queue.ack(first)).isTrue();
+            var next = queue.claimReady();
+            assertThat(next.deliveryId()).isEqualTo("next");
+            assertThat(queue.ack(next)).isTrue();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            assertThat(jedis.exists(DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isFalse();
+        }
+    }
+
+    @Test
+    void indexedReadyHeadCanBeRecoveredAfterTenantMembershipRepair() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            jedis.lpush("dispatch:pending", "head");
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            String members = DeliveryQueueRepository.SEND_MEMBERS;
+            jedis.rename(members, "repairing");
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            jedis.rename("repairing", members);
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isOne();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            var head = queue.claimReady();
+            assertThat(head.deliveryId()).isEqualTo("head");
+            assertThat(queue.ack(head)).isTrue();
+        }
+    }
+
+    @Test
+    void repeatedRecoveryUsesReadyMembershipWithoutScanningTheBacklog() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            String ready = DeliveryQueueRepository.READY_KEY;
+            jedis.lpush("dispatch:pending", "stale");
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            var old = queue.claimReady();
+            // Recovery needs to recognize an already published head after an interrupted handoff.
+            jedis.lpush(ready, "stale");
+            jedis.sadd(ready + ":members", "stale");
+            var scansBefore = jedis.info("commandstats").lines().filter(s -> s.startsWith("cmdstat_lpos:")).findFirst();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            var scansAfter = jedis.info("commandstats").lines().filter(s -> s.startsWith("cmdstat_lpos:")).findFirst();
+            assertThat(scansAfter).isEqualTo(scansBefore);
+            assertThat(jedis.lrange(ready, 0, -1)).containsExactly("stale");
+            var current = queue.claimReady();
+            assertThat(current.deliveryId()).isEqualTo("stale");
+            assertThat(queue.ack(old)).isFalse();
+            assertThat(queue.ack(current)).isTrue();
+            assertThat(jedis.exists(ready, ready + ":members")).isZero();
+        }
+    }
+
+    @Test
     void serializedOutcomesDetermineHealthAcrossReplicaClockSkew() throws Exception {
         var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
         var queue = new DeliveryQueueRepository(pool);

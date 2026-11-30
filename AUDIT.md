@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Ready replay and stale-send recovery
+
+Duplicate admission and ready-list replay preserve an outstanding send owner during Redis repair. Before issuing a new claim, senders check that the delivery still heads its tenant queue. A replay after completion cannot reserve the subscription again. An independent marker distinguishes a temporarily missing reservation hash from an idle dispatcher, including when the last active delivery row has expired.
+
+Stale recovery uses a set to check ready membership. In two local Redis 7 runs with 50,000 ready entries, recovering 1,000 stale sends took 34.8 and 34.9 ms, down from 1.48 seconds before this change. Both runs verified the final queue and index sizes and that a second recovery added zero entries.
+
+Standalone verification passed 577 tests. The Docker-backed suite passed all 631 tests with 97.86% line coverage and 96.28% branch coverage.
+
 ## 2026-11-29 — Subscription failure counts, recovery and fairness
 
 The failure count follows the order in which sends to a subscription commit. A regression test interleaves successes and failures from replicas with skewed clocks and verifies both the disable threshold and the reported timestamps. Each timestamp retains its latest observed value.

@@ -280,8 +280,10 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatch:recovery:staged` | ZSET | Events recovery | Events recovery and ordering lock | Stale IDs awaiting ordered restoration by recorded claim time |
 | `dispatch:send:tenant:{tenantId}` / `dispatch:send:members` | LIST / HASH | Events admission | Events senders | Ordered send backlog and delivery-to-queue membership |
 | `dispatch:send:ready` | LIST | Events admission, completion and recovery | Events senders | One eligible head per ready tenant |
+| `dispatch:send:ready:members` | SET | Events admission, completion and recovery | Events senders | Index of ready heads for duplicate suppression during recovery |
 | `dispatch:sending` / `dispatch:sending:claim_owner` / `dispatch:sending:claimed_at` | LIST / HASH / ZSET | Events senders | Events completion and recovery | Active sends, fenced ownership and recovery deadlines |
 | `dispatch:sending:subscriptions` | HASH | Events senders | Events completion and recovery | Maps each subscription to its reserved tenant head and each reserved or waiting head to its subscription |
+| `dispatch:sending:subscriptions:in-use` | STRING | Events workers | Events workers | Exists while the reservation hash is in use so workers can detect its removal during repair |
 | `dispatch:send:wait:subscription:{subId}` | LIST | Events admission and senders | Events completion | Tenant heads waiting in FIFO order for this subscription |
 | `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
 | `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
