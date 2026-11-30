@@ -39,37 +39,95 @@ public class DeliveryQueueRepository {
 
     static final String SEND_SUBSCRIPTIONS = "dispatch:sending:subscriptions";
 
-    private static final String RELEASE_SUBSCRIPTION_LUA = """
-            local function release_subscription(index, id)
-              local sub = redis.call('HGET', index, 'delivery:' .. id)
-              if sub then
-                if redis.call('HGET', index, sub) == id then redis.call('HDEL', index, sub) end
-                redis.call('HDEL', index, 'delivery:' .. id)
+    // Only the first eligible tenant head for a subscription enters ready. Other tenant heads
+    // wait in FIFO order until completion transfers the reservation to the next one.
+    private static final String SUBSCRIPTION_QUEUE_LUA = """
+            local function delivery_subscription(id)
+              local key = 'delivery:' .. id
+              if redis.call('TYPE', key).ok ~= 'string' then return nil end
+              local ok, row = pcall(cjson.decode, redis.call('GET', key))
+              if ok and type(row) == 'table' and type(row.subscription_id) == 'string' then
+                return 'subscription:' .. row.subscription_id
               end
+            end
+            local function wait_key(sub)
+              return 'dispatch:send:wait:' .. sub
+            end
+            local function check_reservation(index, sub)
+              local active = redis.call('HGET', index, sub)
+              if not active and redis.call('LLEN', wait_key(sub)) > 0 then
+                error('Cannot resolve the subscription reservation for parked sends')
+              end
+              return active
+            end
+            local function reserve(index, sub, id)
+              if not sub then return true end
+              local active = check_reservation(index, sub)
+              if not active or active == id then
+                redis.call('HSET', index, sub, id, 'delivery:' .. id, sub)
+                return true
+              end
+              local queue = wait_key(sub)
+              -- A replay can already be parked. New waiters append in constant time.
+              if not redis.call('HGET', index, 'delivery:' .. id) or not redis.call('LPOS', queue, id) then
+                redis.call('RPUSH', queue, id)
+              end
+              redis.call('HSET', index, 'delivery:' .. id, sub)
+              return false
+            end
+            local function offer(index, ready, id)
+              local sub = redis.call('HGET', index, 'delivery:' .. id) or delivery_subscription(id)
+              if not reserve(index, sub, id) then return 0 end
+              redis.call('LPUSH', ready, id)
+              return 1
+            end
+            local function release(index, ready, sub, id)
+              if not sub then return end
+              if redis.call('HGET', index, sub) == id then
+                local next_id = redis.call('LMOVE', wait_key(sub), ready, 'LEFT', 'LEFT')
+                if next_id then redis.call('HSET', index, sub, next_id)
+                else redis.call('HDEL', index, sub) end
+              else
+                redis.call('LREM', wait_key(sub), 1, id)
+              end
+              redis.call('HDEL', index, 'delivery:' .. id)
             end
             """;
 
-    // Each ready ID is the head of one tenant. Its successor joins behind other ready tenants.
-    static final String FINISH_SEND_LUA = RELEASE_SUBSCRIPTION_LUA + """
-            -- Read the lane and validate the wake destination before clearing claim ownership.
+    static final String FINISH_SEND_LUA = SUBSCRIPTION_QUEUE_LUA + """
             local function prepare_finish(stage, members, ready, id, subscriptions)
               if stage ~= 'SEND' then return end
-              redis.call('HLEN', subscriptions)
               local lane = redis.call('HGET', members, id)
-              if lane and redis.call('LINDEX', lane, 0) == id then
-                local successor = redis.call('LINDEX', lane, 1)
-                if successor then redis.call('LLEN', ready) end
-                return lane, successor
+              if not lane or redis.call('LINDEX', lane, 0) ~= id then
+                error('Cannot resolve the tenant head for the owned send')
               end
-              return false -- send generation whose original lane is already gone
+              local sub = redis.call('HGET', subscriptions, 'delivery:' .. id)
+              local target = sub or delivery_subscription(id)
+              if target then
+                local active = check_reservation(subscriptions, target)
+                if (sub and active ~= id) or (not sub and active == id) then
+                  error('Cannot resolve the subscription reservation for the owned send')
+                end
+              end
+              local successor = redis.call('LINDEX', lane, 1)
+              if sub and redis.call('LLEN', wait_key(sub)) > 0 then redis.call('LLEN', ready) end
+              if successor then
+                redis.call('LLEN', ready)
+                local next_sub = redis.call('HGET', subscriptions, 'delivery:' .. successor)
+                                  or delivery_subscription(successor)
+                if next_sub then
+                  check_reservation(subscriptions, next_sub)
+                  redis.call('LLEN', wait_key(next_sub))
+                end
+              end
+              return lane, successor
             end
             local function finish_send(lane, successor, members, ready, id, subscriptions)
-              if lane then
-                if successor then redis.call('LPUSH', ready, successor) end
-                redis.call('LPOP', lane)
-                redis.call('HDEL', members, id)
-              end
-              if lane ~= nil then release_subscription(subscriptions, id) end
+              if not lane then return end
+              release(subscriptions, ready, redis.call('HGET', subscriptions, 'delivery:' .. id), id)
+              if successor then offer(subscriptions, ready, successor) end
+              redis.call('LPOP', lane)
+              redis.call('HDEL', members, id)
             end
             """;
 
@@ -457,7 +515,7 @@ public class DeliveryQueueRepository {
     /** Transfer the sole ingress claim into its tenant FIFO before admitting another ID. */
     public boolean enqueueForSend(ClaimedDelivery claim, String tenantId) {
         try (Jedis jedis = jedisPool.getResource()) {
-            Object ready = jedis.eval("""
+            Object ready = jedis.eval(SUBSCRIPTION_QUEUE_LUA + """
                     local id = ARGV[1]
                     if redis.call('HGET', KEYS[3], id) ~= ARGV[2]
                        or redis.call('LINDEX', KEYS[1], -1) ~= id then return 0 end
@@ -477,13 +535,13 @@ public class DeliveryQueueRepository {
                       redis.call('HSET', KEYS[4], id, lane)
                       redis.call('RPUSH', lane, id)
                     end
-                    if wake == 1 then redis.call('LPUSH', KEYS[6], id) end
+                    if wake == 1 then wake = offer(KEYS[8], KEYS[6], id) end
                     redis.call('RPOP', KEYS[1])
                     redis.call('ZREM', KEYS[2], id)
                     redis.call('HDEL', KEYS[3], id)
                     return wake
                     """, List.of(PROCESSING_KEY, PROCESSING_CLAIMED_AT_KEY, PROCESSING_CLAIM_OWNER_KEY,
-                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY, SENDING_KEY),
+                            SEND_MEMBERS, SEND_QUEUE_PREFIX + (tenantId == null ? "" : tenantId), READY_KEY, SENDING_KEY, SEND_SUBSCRIPTIONS),
                     List.of(claim.deliveryId(), claim.claimToken()));
             return Long.valueOf(1L).equals(ready);
         }
@@ -492,38 +550,32 @@ public class DeliveryQueueRepository {
     public ClaimedDelivery claimReady() {
         String token = UUID.randomUUID().toString();
         try (Jedis jedis = jedisPool.getResource()) {
-            Object id = jedis.eval("""
-                    -- A system subscription can appear at the head of several event tenants.
-                    -- Serialize its HTTP outcomes while allowing other subscriptions to proceed.
-                    local count = math.min(redis.call('LLEN', KEYS[1]), 32)
-                    for i = 1, count do
-                      local id = redis.call('LINDEX', KEYS[1], -1)
-                      local subscription = nil
-                      local key = 'delivery:' .. id
-                      if redis.call('TYPE', key).ok == 'string' then
-                        local ok, row = pcall(cjson.decode, redis.call('GET', key))
-                        if ok and type(row) == 'table' and type(row.subscription_id) == 'string' then
-                          subscription = 'subscription:' .. row.subscription_id
+            Object id;
+            do {
+                id = jedis.eval(SUBSCRIPTION_QUEUE_LUA + """
+                        local count = math.min(redis.call('LLEN', KEYS[1]), 32)
+                        for i = 1, count do
+                          local id = redis.call('LINDEX', KEYS[1], -1)
+                          if redis.call('HEXISTS', KEYS[4], id) == 1 and redis.call('LPOS', KEYS[2], id) then
+                            redis.call('RPOP', KEYS[1])
+                          else
+                            local sub = delivery_subscription(id)
+                            local previous = redis.call('HGET', KEYS[5], 'delivery:' .. id)
+                            if previous and previous ~= sub then release(KEYS[5], KEYS[1], previous, id) end
+                            if reserve(KEYS[5], sub, id) then
+                              redis.call('ZADD', KEYS[3], ARGV[2], id)
+                              redis.call('HSET', KEYS[4], id, ARGV[1])
+                              return redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
+                            end
+                            -- Already-ready work from an older deployment, or a repaired target.
+                            redis.call('RPOP', KEYS[1])
+                          end
                         end
-                      end
-                      local active = subscription and redis.call('HGET', KEYS[5], subscription)
-                      if redis.call('HEXISTS', KEYS[4], id) == 1 and redis.call('LPOS', KEYS[2], id) then
-                        -- Another ready copy cannot supersede the active send generation.
-                        redis.call('RPOP', KEYS[1])
-                      elseif not active or active == id or redis.call('HEXISTS', KEYS[4], active) == 0 then
-                        redis.call('ZADD', KEYS[3], ARGV[2], id)
-                        redis.call('HSET', KEYS[4], id, ARGV[1])
-                        if subscription then
-                          redis.call('HSET', KEYS[5], subscription, id, 'delivery:' .. id, subscription)
-                        end
-                        return redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
-                      else
-                        redis.call('LMOVE', KEYS[1], KEYS[1], 'RIGHT', 'LEFT')
-                      end
-                    end
-                    return nil
-                    """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS, SEND_SUBSCRIPTIONS),
-                    List.of(token, Long.toString(System.currentTimeMillis())));
+                        if redis.call('LLEN', KEYS[1]) > 0 then return 0 end
+                        return nil
+                        """, List.of(READY_KEY, SENDING_KEY, SEND_TIMES, SEND_OWNERS, SEND_SUBSCRIPTIONS),
+                        List.of(token, Long.toString(System.currentTimeMillis())));
+            } while (Long.valueOf(0L).equals(id));
             return id == null ? null : new ClaimedDelivery((String) id, token, Stage.SEND);
         }
     }
@@ -531,29 +583,31 @@ public class DeliveryQueueRepository {
     /** Reissue a stale send at the head of its own tenant queue. */
     public long recoverStaleSends(long cutoff) {
         try (Jedis jedis = jedisPool.getResource()) {
-            return (long) jedis.eval(RELEASE_SUBSCRIPTION_LUA + """
+            return (long) jedis.eval("""
                     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
                     if #ids == 0 then return 0 end
                     redis.call('LLEN', KEYS[1])
                     redis.call('HLEN', KEYS[3])
-                    redis.call('HLEN', KEYS[7])
                     local moved = 0
                     for _, id in ipairs(ids) do
                       local lane = redis.call('HGET', KEYS[6], id)
-                      if lane and redis.call('LINDEX', lane, 0) == id then
+                      if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id then
                         if not redis.call('LPOS', KEYS[4], id) then
                           redis.call('ZREM', KEYS[5], id)
                           redis.call('LPUSH', KEYS[4], id)
                           moved = moved + 1
                         end
+                        -- Keep the subscription reserved for this head during redelivery.
+                        redis.call('LREM', KEYS[1], 1, id)
+                        redis.call('HDEL', KEYS[3], id)
+                        redis.call('ZREM', KEYS[2], id)
+                      elseif #ids == tonumber(ARGV[2]) then
+                        -- Revisit unresolved claims after older due claims get a turn.
+                        redis.call('ZADD', KEYS[2], tonumber(ARGV[1]) + 1, id)
                       end
-                      redis.call('LREM', KEYS[1], 1, id)
-                      release_subscription(KEYS[7], id)
-                      redis.call('HDEL', KEYS[3], id)
-                      redis.call('ZREM', KEYS[2], id)
                     end
                     return moved
-                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS, SEND_SUBSCRIPTIONS),
+                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS),
                     List.of(Long.toString(cutoff), Integer.toString(RECOVERY_SCAN_LIMIT)));
         }
     }

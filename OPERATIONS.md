@@ -442,7 +442,9 @@ Contributions of a packaged dashboard JSON are welcome.
 
 For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starting upgraded replicas. The new workers route the existing producer queue into durable tenant send queues. For a cutover that requires exact first-send order, pause producers and let legacy workers drain pending, retry and processing queues first. Old workers ignore the new tenant queues. If a legacy worker crashed, recovery can reconstruct a rotated processing list from distinct, reliable claim timestamps. Missing, tied or clock-skewed timestamps can leave the original order ambiguous.
 
-Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*`, `dispatch:failure-streak:*` and `dispatch:recovery:staged`, including `ZLEXCOUNT` and `ZREMRANGEBYLEX` for failure accounting, `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
+
+If an in-flight send stays stale, inspect its entry in `dispatch:send:members` and the head of the referenced tenant list. Recovery retains the claim when it cannot identify that head. Restore the original membership and tenant list before retrying recovery. Heads waiting for another tenant to finish using the same subscription are visible in `dispatch:send:wait:subscription:{subId}`. Their reservation is recorded in `dispatch:sending:subscriptions`.
 
 ### Rolling back tenant-ordered dispatch
 
@@ -450,7 +452,7 @@ Before starting the new workers, verify that their Redis ACL permits access to `
 2. Run the following read-only check against the dispatch Redis database. Its single result includes queued, in-flight, deferred, staged and parked work.
 
    ```sh
-   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members dispatch:send:members dispatch:send:ready dispatch:sending
+   redis-cli EXISTS dispatch:pending dispatch:processing dispatch:retry dispatch:recovery:staged dispatch:ordering:members dispatch:send:members dispatch:send:ready dispatch:sending dispatch:sending:subscriptions
    ```
 
 3. Wait for `0`, then stop all upgraded workers and repeat the check while producers are still paused. If the result is positive, resume upgraded workers and continue draining. An older worker cannot wake a parked delivery.

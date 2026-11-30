@@ -15,15 +15,12 @@ import io.runcycles.events.model.WebhookStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 
 import java.time.DateTimeException;
 import java.time.Instant;
-import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 @Repository
 public class SubscriptionRepository {
@@ -43,11 +40,6 @@ public class SubscriptionRepository {
               return 0
             end
             redis.call('ZCARD', KEYS[4]) -- validate the outbox before committing a terminal state
-            if ARGV[15] ~= '' then
-              if ARGV[16] == 'true' then redis.call('DEL', KEYS[7]) end
-              redis.call('ZADD', KEYS[7], 0, ARGV[15])
-              redis.call('EXPIRE', KEYS[7], ARGV[17])
-            end
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
             redis.call('SET', KEYS[3], ARGV[5], 'NX')
             redis.call('ZADD', KEYS[4], ARGV[6], ARGV[7])
@@ -74,13 +66,6 @@ public class SubscriptionRepository {
             elseif not subscription or subscription ~= ARGV[4] then
               return 0
             end
-            if ARGV[9] ~= '' and redis.call('ZLEXCOUNT', KEYS[4], '(' .. string.sub(ARGV[8], 2), '+')
-                ~= tonumber(ARGV[9]) then return 0 end
-            if ARGV[8] == '+' then
-              redis.call('DEL', KEYS[4])
-            elseif ARGV[8] ~= '' then
-              redis.call('ZREMRANGEBYLEX', KEYS[4], '-', ARGV[8])
-            end
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
             if ARGV[3] == '1' then
               redis.call('SET', KEYS[2], ARGV[5], 'KEEPTTL')
@@ -88,9 +73,6 @@ public class SubscriptionRepository {
             end
             return 2
             """;
-
-    @Value("${events.retention.delivery-ttl-days:14}")
-    private int deliveryTtlDays = 14;
 
     private final JedisPool jedisPool;
     private final ObjectMapper objectMapper;
@@ -179,18 +161,10 @@ public class SubscriptionRepository {
                 WebhookStatus previousStatus = null;
                 String updatedSubscription = "";
                 String disableTaskJson = "";
-                String streakMember = "";
-                boolean resetStreak = false;
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
-                    failures = failureCount(sub);
-                    Instant lastSuccess = readTimestamp(sub.get("last_success_at"));
-                    boolean counts = lastSuccess == null || occurredAt.isAfter(lastSuccess);
-                    if (counts) {
-                        resetStreak = failures == 0;
-                        failures = (int) Math.min((long) failures + 1, Integer.MAX_VALUE);
-                        streakMember = streakTime(occurredAt) + ":" + failedDelivery.getDeliveryId();
-                    }
+                    // The queue serializes this subscription across replicas. Their clocks can disagree.
+                    failures = (int) Math.min((long) failureCount(sub) + 1, Integer.MAX_VALUE);
                     JsonNode thresholdNode = sub.path("disable_after_failures");
                     int threshold = thresholdNode.isIntegralNumber() && thresholdNode.canConvertToInt()
                             && thresholdNode.intValue() > 0
@@ -198,7 +172,7 @@ public class SubscriptionRepository {
                     String previous = sub.path("status").asText("");
                     previousStatus = parseStatus(previous);
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
-                    disabledNow = counts && disableEligible && failures > threshold;
+                    disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
                     putLatestTimestamp(sub, "last_triggered_at", occurredAt);
                     putLatestTimestamp(sub, "last_failure_at", occurredAt);
@@ -218,7 +192,7 @@ public class SubscriptionRepository {
                         EventRepository.dispatcherOutboxTaskKey(deliveryFailedEventTask.taskId()),
                         EventRepository.DISPATCHER_OUTBOX_PENDING_KEY,
                         EventRepository.dispatcherOutboxTaskKey(disableEventTask.taskId()),
-                        claim.ownerKey(), "dispatch:failure-streak:" + subscriptionId);
+                        claim.ownerKey());
                 java.util.List<String> args = java.util.List.of(
                         currentDelivery,
                         failedDeliveryJson,
@@ -233,8 +207,7 @@ public class SubscriptionRepository {
                         Long.toString(disableEventTask.createdAt().toEpochMilli()),
                         disableEventTask.taskId(),
                         claim.deliveryId(),
-                        claim.claimToken(), streakMember, Boolean.toString(resetStreak),
-                        Long.toString(TimeUnit.DAYS.toSeconds(deliveryTtlDays)));
+                        claim.claimToken());
                 Object result = jedis.eval(FINALIZE_DELIVERY_FAILURE_LUA, keys, args);
                 if (Long.valueOf(-2L).equals(result)) {
                     return new TerminalFailureUpdate(false, false, subscriptionFound, 0, false, null);
@@ -291,39 +264,20 @@ public class SubscriptionRepository {
                 String currentSubscription = jedis.get(subscriptionKey);
                 boolean subscriptionFound = currentSubscription != null;
                 String updatedSubscription = "";
-                String streakKey = "dispatch:failure-streak:" + subscriptionId;
-                String trimThrough = "";
-                String expectedNewer = "";
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
-                    Instant lastSuccess = readTimestamp(sub.get("last_success_at"));
-                    if (lastSuccess == null || occurredAt.isAfter(lastSuccess)) {
-                        Instant lastFailure = readTimestamp(sub.get("last_failure_at"));
-                        int current = failureCount(sub);
-                        if (current > 0 && lastFailure != null && lastFailure.isAfter(occurredAt)) {
-                            // A late success splits the streak. Retain failures strictly after it.
-                            String bound = streakTime(occurredAt) + ";";
-                            long newer = jedis.zlexcount(streakKey, "(" + bound, "+");
-                            // Legacy rows may only have last_failure_at as evidence of a later failure.
-                            sub.put("consecutive_failures", Math.min(current, Math.max(1L, newer)));
-                            trimThrough = "[" + bound;
-                            expectedNewer = Long.toString(newer);
-                        } else {
-                            sub.put("consecutive_failures", 0);
-                            trimThrough = "+";
-                        }
-                    }
+                    sub.put("consecutive_failures", 0);
                     putLatestTimestamp(sub, "last_triggered_at", occurredAt);
                     putLatestTimestamp(sub, "last_success_at", occurredAt);
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
                         java.util.List.of(deliveryKey, subscriptionKey,
-                                claim.ownerKey(), streakKey),
+                                claim.ownerKey()),
                         java.util.List.of(currentDelivery, successfulDeliveryJson,
                                 subscriptionFound ? "1" : "0",
                                 subscriptionFound ? currentSubscription : "",
-                                updatedSubscription, claim.deliveryId(), claim.claimToken(), trimThrough, expectedNewer));
+                                updatedSubscription, claim.deliveryId(), claim.claimToken()));
                 if (Long.valueOf(-2L).equals(result)) {
                     return new DeliverySuccessUpdate(false, false, subscriptionFound);
                 }
@@ -363,11 +317,6 @@ public class SubscriptionRepository {
     private void putLatestTimestamp(ObjectNode row, String field, Instant occurredAt) {
         Instant stored = readTimestamp(row.get(field));
         if (stored == null || occurredAt.isAfter(stored)) row.put(field, occurredAt.toString());
-    }
-
-    // Fixed-width fields sort chronologically across the full Instant range and retain nanoseconds.
-    private static String streakTime(Instant time) {
-        return String.format(Locale.ROOT, "%017d%09d", time.getEpochSecond() - Instant.MIN.getEpochSecond(), time.getNano());
     }
 
     private ObjectNode requireObject(String json) throws Exception {

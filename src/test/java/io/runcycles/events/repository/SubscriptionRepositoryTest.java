@@ -241,7 +241,7 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
-    void failureAtOrBeforeTheLastSuccessDoesNotAdvanceTheStreak() {
+    void serializedFailureAdvancesTheStreakEvenWithAnEqualTimestamp() {
         var failed = failedDelivery();
         var at = Instant.parse("2026-07-15T12:00:00Z");
         when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
@@ -249,12 +249,12 @@ class SubscriptionRepositoryTest {
                 {"status":"ACTIVE","last_success_at":"2026-07-15T12:00:00Z",
                  "consecutive_failures":1,"disable_after_failures":1}
                 """);
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(2L);
         var result = repository.finalizeDeliveryFailure("sub-1", claimFor(failed), failed, at, 1,
                 disableTask(), deliveryFailedTask());
         assertThat(result.applied()).isTrue();
-        assertThat(result.consecutiveFailures()).isOne();
-        assertThat(result.disabledNow()).isFalse();
+        assertThat(result.consecutiveFailures()).isEqualTo(2);
+        assertThat(result.disabledNow()).isTrue();
     }
 
     @Test
@@ -404,7 +404,7 @@ class SubscriptionRepositoryTest {
         @SuppressWarnings("unchecked")
         org.mockito.ArgumentCaptor<List<String>> args = org.mockito.ArgumentCaptor.forClass(List.class);
         verify(jedis).eval(anyString(), eq(List.of("delivery:del-1", "webhook:sub-1",
-                "dispatch:processing:claim_owner", "dispatch:failure-streak:sub-1")), args.capture());
+                "dispatch:processing:claim_owner")), args.capture());
         JsonNode updated = objectMapper.readTree(args.getValue().get(4));
         assertThat(updated.path("consecutive_failures").asInt()).isZero();
         assertThat(updated.path("last_triggered_at").asText()).isEqualTo(now.toString());
@@ -436,7 +436,7 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
-    void lateSuccessPreservesTheKnownLaterFailureFromALegacyRow() throws Exception {
+    void serializedSuccessResetsALegacyStreakEvenWithAnEarlierTimestamp() throws Exception {
         var success = successfulDelivery();
         when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
         when(jedis.get("webhook:sub-1")).thenReturn("""
@@ -448,7 +448,7 @@ class SubscriptionRepositoryTest {
         @SuppressWarnings("unchecked")
         org.mockito.ArgumentCaptor<List<String>> args = org.mockito.ArgumentCaptor.forClass(List.class);
         verify(jedis).eval(anyString(), anyList(), args.capture());
-        assertThat(objectMapper.readTree(args.getValue().get(4)).path("consecutive_failures").intValue()).isOne();
+        assertThat(objectMapper.readTree(args.getValue().get(4)).path("consecutive_failures").intValue()).isZero();
     }
 
     @Test

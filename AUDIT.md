@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Subscription failure counts, recovery and fairness
+
+The failure count follows the order in which sends to a subscription commit. A regression test interleaves successes and failures from replicas with skewed clocks and verifies both the disable threshold and the reported timestamps. Each timestamp retains its latest observed value.
+
+Send recovery keeps stale claims while tenant membership is under repair. A full batch of unresolved claims yields to other tenants on the next pass. A busy subscription parks tenant heads in a FIFO and releases one waiter on completion. Redis tests cover 1,024 waiting tenants, admission replay, retry completion, recovery after repair and conversion of an existing ready backlog.
+
+Standalone verification passed 577 tests. The Docker-backed profile passed all 626 tests with 97.86% line coverage and 96.28% branch coverage. At 20 deliveries/s across 16 tenants on two workers, all 320 measured deliveries succeeded once on their first attempt and arrived in tenant order. Healthy-tenant p95 was 13.4 ms with fast receivers and 12.1 ms with one receiver delaying responses by 500 ms.
+
 ## 2026-11-29 — Recovery and subscription health follow-up
 
 A send retains its claim until both tenant queues have advanced. Stale recovery checks the durable tenant head and the ready list when the sending list is missing. Redis regression tests exercise both repairs and check that successors wake once.
