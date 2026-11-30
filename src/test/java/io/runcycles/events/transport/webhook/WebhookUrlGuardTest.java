@@ -110,6 +110,9 @@ class WebhookUrlGuardTest {
         assertThat(guard.check("https://169.254.169.254/latest/meta-data")).startsWith("Resolves to blocked IP:");
         assertThat(guard.check("https://[fe80::1]/hook")).startsWith("Resolves to blocked IP:");
         assertThat(guard.check("https://[fd00::1]/hook")).startsWith("Resolves to blocked IP:");
+        for (String address : List.of("64:ff9b::c000:201", "64:ff9b:1::1", "2002:c000:0201::1", "::c000:201")) {
+            assertThat(guard.check("https://[" + address + "]/hook")).startsWith("Resolves to blocked IP:");
+        }
     }
 
     @Test

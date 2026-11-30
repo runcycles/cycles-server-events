@@ -167,9 +167,10 @@ disables only the baseline, logs a warning, and does not override admin ranges
 or the unspecified-address check. A malformed CIDR defers the delivery and increments
 `cycles_webhook_security_config_indeterminate_total`. The guard checks the hostname allowlist before DNS. An unresolved allowed hostname
 uses the subscription’s retry policy. Every retry rechecks the resolved addresses.
-Host resolution is checked immediately before delivery, but the JDK HTTP client
-performs its own connection-time DNS lookup; deployments requiring DNS-rebinding
-resistance must enforce the same egress policy in a proxy or network firewall.
+The HTTP/1.1 client connects directly to an address approved for that attempt. TLS
+verification, SNI and the Host header use the subscription hostname. The baseline
+also blocks IPv6 translation and tunnel prefixes. Redirects and automatic POST
+replays are disabled.
 
 The Redis client sets the connection name `cycles-server-events`; a
 least-privilege Redis ACL therefore needs `+client|setname` in addition to the
@@ -313,7 +314,7 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Admission also records every new delivery in its subscription FIFO. A delivery can send once it heads both queues. This preserves the chronological order of system-subscription replays across tenants, including when the first attempt is deferred. If a stored delivery changes target, it reenters admission behind work already queued for its tenant and new subscription. Each committed success resets the consecutive failure count, and each terminal failure increments it. A dispatched retry commits its attempt count and deadline together. It also updates `last_triggered_at` when the subscription row is readable, writable, and stable. If the row changes twice during that update, the worker commits the retry and logs the skipped timestamp. Each health timestamp keeps its latest observed value across ordinary clock differences. A worker replaces a stored value more than five minutes ahead of its clock on the next write to that field. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Admission also records every new delivery in its subscription FIFO. A delivery can send once it heads both queues. This preserves the chronological order of system-subscription replays across tenants, including when the first attempt is deferred. If a stored delivery changes target, it reenters admission behind work already queued for its tenant and new subscription. Each committed success resets the consecutive failure count, and each terminal failure increments it. A dispatched retry commits its attempt count and deadline together. It also updates `last_triggered_at` when the subscription row is readable, writable, and stable. If the row changes twice during that update, the worker commits the retry and logs the skipped timestamp. Each health timestamp keeps its latest observed value across ordinary clock differences. Workers preserve and log values more than five minutes ahead of their clock. The next write repairs a value more than one year ahead. A terminal response that cannot update subscription health is checkpointed on its delivery. Recovery retries the accounting and required event publication without repeating the POST. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
 
 Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
 

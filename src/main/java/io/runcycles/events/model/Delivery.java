@@ -1,5 +1,6 @@
 package io.runcycles.events.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -9,6 +10,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.With;
 
 import java.time.Instant;
 
@@ -89,6 +91,27 @@ public class Delivery {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonProperty("traceparent_inbound_valid")
     private Boolean traceparentInboundValid;
+
+    @JsonIgnore
+    private Instant dispatchStartedAt;
+
+    public Instant dispatchTimeOr(Instant fallback) {
+        return dispatchStartedAt == null ? fallback : dispatchStartedAt;
+    }
+
+    // Present in Redis only while a terminal response awaits subscription/outbox reconciliation.
+    @JsonProperty("_terminal_health")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @With
+    private TerminalHealth terminalHealth;
+
+    public record TerminalHealth(String subscriptionId, String tenantId, Instant dispatchedAt,
+                                 int disableAfter, DispatcherEventTask disabled, DispatcherEventTask failed,
+                                 boolean failureStaged) {
+        public TerminalHealth withStagedFailure() {
+            return new TerminalHealth(subscriptionId, tenantId, dispatchedAt, disableAfter, disabled, failed, true);
+        }
+    }
 
     // Use the same string identity as the Redis subscription reservation. Other JSON
     // types leave the ID missing and are quarantined by the repository's identity check.

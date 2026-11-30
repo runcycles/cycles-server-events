@@ -8,6 +8,13 @@ import io.runcycles.events.model.Event;
 import io.runcycles.events.model.Subscription;
 import io.runcycles.events.transport.Transport;
 import io.runcycles.events.transport.TransportResult;
+import okhttp3.Dns;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okio.BufferedSink;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,15 +23,17 @@ import org.springframework.boot.info.BuildProperties;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.net.InetAddress;
+import java.net.Proxy;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
@@ -39,15 +48,14 @@ public class WebhookTransport implements Transport {
             "x-cycles-trace-id",
             "x-cycles-signature",
             "x-request-id",
-            "traceparent");
+            "traceparent", "host", "content-length", "transfer-encoding", "connection", "expect", "upgrade", "proxy-authorization");
 
     private final ObjectMapper objectMapper;
     private final PayloadSigner payloadSigner;
     private final TraceContext traceContext;
-    private final HttpClient httpClient;
+    private final OkHttpClient httpClient;
     private final String userAgent;
 
-    private final int timeoutSeconds;
 
     public WebhookTransport(ObjectMapper objectMapper, PayloadSigner payloadSigner,
                             TraceContext traceContext,
@@ -57,10 +65,14 @@ public class WebhookTransport implements Transport {
         this.objectMapper = objectMapper;
         this.payloadSigner = payloadSigner;
         this.traceContext = traceContext;
-        this.timeoutSeconds = timeoutSeconds;
-        this.httpClient = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(connectTimeoutSeconds))
+        this.httpClient = new OkHttpClient.Builder()
+                .protocols(List.of(Protocol.HTTP_1_1))
+                .proxy(Proxy.NO_PROXY)
+                .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+                .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+                .callTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
                 .build();
         String version = buildProperties != null ? buildProperties.getVersion() : "dev";
         this.userAgent = "cycles-server-events/" + version;
@@ -72,13 +84,15 @@ public class WebhookTransport implements Transport {
     }
 
     @Override
-    public TransportResult deliver(Event event, Subscription subscription, String signingSecret, Delivery delivery) {
+    public TransportResult deliver(Event event, Subscription subscription, String signingSecret, Delivery delivery,
+                                   List<InetAddress> approvedAddresses) {
         var bodyStarted = new AtomicBoolean();
         long start = System.currentTimeMillis();
         URI targetUri = null;
         String traceId = null;
         try {
-            traceId = traceContext.resolveOrMintTraceId(event);
+            traceId = delivery != null && TraceContext.isValidTraceId(delivery.getTraceId())
+                    ? delivery.getTraceId() : traceContext.resolveOrMintTraceId(event);
             String payload = objectMapper.writeValueAsString(event.withTraceId(traceId));
             targetUri = URI.create(subscription.getUrl());
             // Preserve inbound sampling decision when the originating HTTP
@@ -89,23 +103,25 @@ public class WebhookTransport implements Transport {
                     && traceId.equals(event.getTraceId())
                     && Boolean.TRUE.equals(delivery.getTraceparentInboundValid()))
                     ? delivery.getTraceFlags() : null;
-            var body = HttpRequest.BodyPublishers.ofString(payload);
-            // The JDK subscribes when it starts sending the body on the connection.
-            // Keep the original Content-Length and track attempts that lose their reply.
-            var trackedBody = HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
-                bodyStarted.set(true);
-                body.subscribe(subscriber);
-            }, body.contentLength());
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                    .uri(targetUri)
+            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            RequestBody body = new RequestBody() {
+                public MediaType contentType() { return MediaType.get("application/json"); }
+                public long contentLength() { return bytes.length; }
+                public boolean isOneShot() { return true; }
+                public void writeTo(BufferedSink sink) throws IOException {
+                    bodyStarted.set(true);
+                    sink.write(bytes);
+                }
+            };
+            Request.Builder reqBuilder = new Request.Builder()
+                    .url(subscription.getUrl())
                     .header("Content-Type", "application/json")
                     .header("User-Agent", userAgent)
                     .header("X-Cycles-Event-Id", event.getEventId())
                     .header("X-Cycles-Event-Type", event.getEventType())
                     .header("X-Cycles-Trace-Id", traceId)
                     .header("traceparent", traceContext.buildTraceparent(traceId, traceFlags))
-                    .timeout(Duration.ofSeconds(timeoutSeconds))
-                    .POST(trackedBody);
+                    .post(body);
 
             if (event.getRequestId() != null && !event.getRequestId().isBlank()) {
                 reqBuilder.header("X-Request-Id", event.getRequestId());
@@ -117,29 +133,36 @@ public class WebhookTransport implements Transport {
                 addCustomHeaders(reqBuilder, subscription.getHeaders(), subscription);
             }
 
-            // Webhook acknowledgement is the final HTTP status. Closing an unread
-            // response stream cancels any remaining body without waiting for EOF.
-            HttpResponse<InputStream> response = httpClient.send(
-                    reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
-            try {
-                response.body().close();
-            } catch (IOException closingBody) {
-                LOG.debug("Failed to close webhook response body after HTTP {}", response.statusCode());
+            // A request-specific resolver also isolates connection-pool eligibility. Use the
+            // checked addresses for TCP and keep the original origin for SNI, TLS and Host.
+            var addresses = List.copyOf(approvedAddresses);
+            if (addresses.isEmpty()) throw new UnknownHostException("No approved webhook address");
+            var request = reqBuilder.build();
+            String host = request.url().host();
+            // IP-literal origins skip the DNS callback in OkHttp.
+            if ((host.indexOf(':') >= 0 || host.matches("[0-9.]+")) && !addresses.contains(InetAddress.getByName(host))) {
+                throw new IllegalArgumentException("Webhook origin differs from the approved destination");
+            }
+            var pinned = httpClient.newBuilder().dns(new ApprovedDns(host, addresses)).build();
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Webhook delivery interrupted");
+            int status;
+            try (var response = pinned.newCall(request).execute()) {
+                status = response.code();
             }
             int elapsed = (int) (System.currentTimeMillis() - start);
-            boolean success = response.statusCode() >= 200 && response.statusCode() < 300;
+            boolean success = status >= 200 && status < 300;
             return TransportResult.builder()
                     .success(success)
-                    .statusCode(response.statusCode())
+                    .statusCode(status)
                     .requestBodyStarted(bodyStarted.get())
                     .latencyMs(elapsed)
-                    .errorMessage(success ? null : "HTTP " + response.statusCode())
+                    .errorMessage(success ? null : "HTTP " + status)
                     .build();
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            String error = e instanceof java.net.http.HttpTimeoutException ? "Webhook response timed out" : e.getMessage();
+            String error = e instanceof InterruptedIOException ? "Webhook response timed out" : e.getMessage();
             int elapsed = (int) (System.currentTimeMillis() - start);
             LOG.warn("Webhook delivery transport failed: delivery_id={} event_id={} event_type={} subscription_id={} tenant_id={} target_host={} latency_ms={} trace_id={} exception_class={} error={}",
                     safe(delivery != null ? delivery.getDeliveryId() : null),
@@ -162,7 +185,16 @@ public class WebhookTransport implements Transport {
         }
     }
 
-    private void addCustomHeaders(HttpRequest.Builder reqBuilder, Map<String, String> headers, Subscription subscription) {
+    // Value equality allows connection reuse only for the same host and approved address set.
+    private record ApprovedDns(String host, List<InetAddress> addresses) implements Dns {
+        @Override
+        public List<InetAddress> lookup(String name) throws UnknownHostException {
+            if (!host.equalsIgnoreCase(name)) throw new UnknownHostException("Unexpected webhook hostname");
+            return addresses;
+        }
+    }
+
+    private void addCustomHeaders(Request.Builder reqBuilder, Map<String, String> headers, Subscription subscription) {
         headers.forEach((name, value) -> {
             if (isReservedHeader(name)) {
                 LOG.warn("Webhook custom header ignored because it is reserved: subscription_id={} tenant_id={} header_name={}",
@@ -174,7 +206,7 @@ public class WebhookTransport implements Transport {
             try {
                 reqBuilder.header(name, value);
             } catch (IllegalArgumentException | NullPointerException invalidHeader) {
-                // The JDK exception message can include a credential verbatim.
+                // A header-validation exception can contain the credential itself.
                 throw new IllegalArgumentException("Invalid custom webhook header: " + safe(name));
             }
         });

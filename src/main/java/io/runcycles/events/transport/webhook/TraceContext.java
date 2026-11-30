@@ -38,7 +38,7 @@ public class TraceContext {
     private static final String DEFAULT_TRACE_FLAGS = "01";
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
-    private final SecureRandom random = new SecureRandom();
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     /**
      * Return the event's trace-id if present and well-formed, otherwise
@@ -51,6 +51,10 @@ public class TraceContext {
                 return candidate;
             }
         }
+        return newTraceId();
+    }
+
+    public static String newTraceId() {
         return mintHex(16);
     }
 
@@ -76,11 +80,11 @@ public class TraceContext {
         return mintHex(8);
     }
 
-    private String mintHex(int bytes) {
+    private static String mintHex(int bytes) {
         byte[] buf = new byte[bytes];
         var zero = new byte[bytes];
         do {
-            random.nextBytes(buf);
+            RANDOM.nextBytes(buf);
         } while (java.util.Arrays.equals(buf, zero));
         char[] out = new char[bytes * 2];
         for (int i = 0; i < bytes; i++) {

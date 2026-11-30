@@ -57,6 +57,7 @@ class DeliveryHandlerTest {
         handler = new DeliveryHandler(deliveryRepository, eventRepository,
                 subscriptionRepository, queueRepository, transport, metrics, validator,
                 urlGuard, 86400000L);
+        lenient().when(deliveryRepository.bindTrace(any(), anyString())).thenAnswer(call -> call.getArgument(1));
         lenient().when(deliveryRepository.updateOwned(any(Delivery.class), any(ClaimedDelivery.class)))
                 .thenReturn(true);
         lenient().when(deliveryRepository.updateOwnedAndScheduleRetry(
@@ -162,7 +163,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
         when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any()))
                 .thenReturn(new DeliverySuccessUpdate(false, true, true));
 
@@ -183,7 +184,7 @@ class DeliveryHandlerTest {
                 .backoffMultiplier(null).maxDelayMs(null).build());
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         when(deliveryRepository.updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean()))
                 .thenReturn(false);
 
@@ -230,7 +231,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), eq("secret"), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), eq("secret"), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -254,7 +255,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), eq("secret"), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), eq("secret"), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -286,7 +287,7 @@ class DeliveryHandlerTest {
 
         verify(queueRepository).scheduleRetryOwned(claimed("del-1"), retryAt);
         verify(eventRepository, never()).findById(anyString());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         assertThat(delivery.getAttempts()).isEqualTo(2);
     }
 
@@ -306,7 +307,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), eq("secret"), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), eq("secret"), any(), any())).thenReturn(successResult());
         when(subscriptionRepository.finalizeDeliverySuccess(
                 eq("sub-1"), eq(claimed("del-1")), eq(delivery), any()))
                 .thenThrow(new IllegalStateException("redis down"));
@@ -316,7 +317,8 @@ class DeliveryHandlerTest {
                 .hasMessageContaining("redis down");
 
         verify(deliveryRepository, never()).updateOwned(any(), any());
-        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.PENDING);
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.SUCCESS);
+        verify(deliveryRepository).checkpointTerminal(any(), any(), any());
     }
 
     // --- Delivery not found / wrong status ---
@@ -328,7 +330,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-missing"));
 
         verify(eventRepository, never()).findById(anyString());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -340,7 +342,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         verify(eventRepository, never()).findById(anyString());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -351,7 +353,7 @@ class DeliveryHandlerTest {
 
         handler.handle(claimed("del-1"));
 
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     // --- Missing dependencies ---
@@ -421,7 +423,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -447,7 +449,7 @@ class DeliveryHandlerTest {
                 .build());
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -476,7 +478,7 @@ class DeliveryHandlerTest {
                 .build());
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -500,7 +502,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -521,7 +523,7 @@ class DeliveryHandlerTest {
         sub.setRetryPolicy(null); // use defaults
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -541,7 +543,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(3);
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -562,7 +564,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -584,7 +586,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -602,7 +604,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(null); // null starts at 0
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -634,7 +636,7 @@ class DeliveryHandlerTest {
         assertThat(delivery.getErrorMessage()).isNull();
         assertThat(delivery.getTraceId()).isEqualTo("0123456789abcdef0123456789abcdef");
         verify(deliveryRepository, never()).updateOwned(any(), any());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         assertThat(counter(CyclesMetrics.DELIVERY_FAILED,
                 "tenant", "t-1", "event_type", "tenant.created",
                 "reason", "missing_signing_secret")).isEqualTo(1.0);
@@ -653,7 +655,7 @@ class DeliveryHandlerTest {
         assertThatThrownBy(() -> handler.handle(claimed("del-1")))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("decrypt failed");
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     // --- Null attempts ---
@@ -667,7 +669,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -686,7 +688,7 @@ class DeliveryHandlerTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("expired");
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -698,7 +700,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -715,7 +717,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("s");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -736,7 +738,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult()); // 500
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult()); // 500
 
         handler.handle(claimed("del-1"));
 
@@ -757,7 +759,7 @@ class DeliveryHandlerTest {
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
         TransportResult r = TransportResult.builder().success(false).statusCode(422).latencyMs(25)
                 .errorMessage("unprocessable").build();
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(r);
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(r);
 
         handler.handle(claimed("del-1"));
 
@@ -776,7 +778,7 @@ class DeliveryHandlerTest {
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
         TransportResult r = TransportResult.builder().success(false).statusCode(0).latencyMs(0)
                 .errorMessage("connection refused").build();
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(r);
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(r);
 
         handler.handle(claimed("del-1"));
 
@@ -858,7 +860,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -882,7 +884,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -904,7 +906,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(3); // becomes 4, still below 10
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -926,7 +928,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(e);
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
@@ -941,36 +943,40 @@ class DeliveryHandlerTest {
         // the dispatcher MUST NOT overwrite it even if Event carries a
         // different value — admin-authored stamps are authoritative.
         Delivery delivery = pendingDelivery();
-        delivery.setTraceId("admin-stamped-aaaaaaaaaaaaaaaaaaa0");
+        delivery.setTraceId("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         Event e = testEvent();
-        e.setTraceId("event-trace-bbbbbbbbbbbbbbbbbbbbb0");
+        e.setTraceId("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         when(eventRepository.findById("evt-1")).thenReturn(e);
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
-        assertThat(delivery.getTraceId()).isEqualTo("admin-stamped-aaaaaaaaaaaaaaaaaaa0");
+        assertThat(delivery.getTraceId()).isEqualTo("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     }
 
     // --- webhook.disabled emit on auto-disable (spec v0.1.25.33) ---
 
-    @Test
-    void autoDisable_emitsWebhookDisabledEvent_withConformingPayload() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"t-1"})
+    void autoDisable_emitsWebhookDisabledEvent_withConformingPayload(String owner) {
         Delivery delivery = pendingDelivery();
         delivery.setAttempts(5); // becomes 6 > maxRetries(5), exhausts retries
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         Subscription sub = activeSubscription();
+        sub.setTenantId(owner);
+        String expectedTenant = owner == null ? "__system__" : owner;
         sub.setConsecutiveFailures(10); // becomes 11 > disableAfterFailures
         when(subscriptionRepository.finalizeDeliveryFailure(
                 eq("sub-1"), eq(claimed("del-1")), eq(delivery), any(), eq(10), any(), any(), anyBoolean()))
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -983,7 +989,7 @@ class DeliveryHandlerTest {
                 .findFirst().orElseThrow();
         assertThat(emitted.getEventType()).isEqualTo("webhook.disabled");
         assertThat(emitted.getCategory()).isEqualTo("webhook");
-        assertThat(emitted.getTenantId()).isEqualTo("t-1");
+        assertThat(emitted.getTenantId()).isEqualTo(expectedTenant);
         // scope null matches admin's WebhookAdminController.emitWebhookLifecycleEvent
         // convention on all webhook.* lifecycle emits.
         assertThat(emitted.getScope()).isNull();
@@ -992,7 +998,7 @@ class DeliveryHandlerTest {
         assertThat(emitted.getActor()).isNotNull();
         assertThat(emitted.getActor().getType()).isEqualTo("system");
         assertThat(emitted.getData()).containsEntry("subscription_id", "sub-1");
-        assertThat(emitted.getData()).containsEntry("tenant_id", "t-1");
+        assertThat(emitted.getData()).containsEntry("tenant_id", expectedTenant);
         assertThat(emitted.getData()).containsEntry("previous_status", "ACTIVE");
         assertThat(emitted.getData()).containsEntry("new_status", "DISABLED");
         assertThat(emitted.getData()).containsEntry("changed_fields", List.of());
@@ -1014,7 +1020,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -1035,7 +1041,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(3); // becomes 4, still below 10
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -1060,7 +1066,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(0); // stays far below auto-disable
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -1112,7 +1118,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -1131,7 +1137,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
-        when(urlGuard.check("https://example.com/webhook"))
+        when(urlGuard.check(eq("https://example.com/webhook"), anyList()))
                 .thenReturn("Resolves to blocked IP: 10.0.0.5");
 
         handler.handle(claimed("del-1"));
@@ -1141,7 +1147,7 @@ class DeliveryHandlerTest {
                 .isEqualTo("Delivery blocked by webhook security policy: Resolves to blocked IP: 10.0.0.5");
         verify(deliveryRepository).updateOwned(eq(delivery), eq(claimed("del-1")));
         // Never contacted the endpoint, never scheduled a retry
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         // Policy block says nothing about endpoint health — no consecutive-failure
         // increment, no auto-disable side effect from a config tightening.
@@ -1163,7 +1169,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
-        when(urlGuard.check("https://example.com/webhook"))
+        when(urlGuard.check(eq("https://example.com/webhook"), anyList()))
                 .thenThrow(new IllegalStateException("Webhook security config indeterminate"));
 
         assertThatThrownBy(() -> handler.handle(claimed("del-1")))
@@ -1174,7 +1180,7 @@ class DeliveryHandlerTest {
         // scheduling, no consecutive-failure accounting.
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.PENDING);
         verify(deliveryRepository, never()).updateOwned(any(), any());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
                 anyString(), any(), any(), any(), anyInt(), any(), any(), anyBoolean());
@@ -1205,7 +1211,7 @@ class DeliveryHandlerTest {
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
-        when(urlGuard.check(sub.getUrl())).thenThrow(new WebhookUrlGuard.HostResolutionException(
+        when(urlGuard.check(eq(sub.getUrl()), anyList())).thenThrow(new WebhookUrlGuard.HostResolutionException(
                 new java.net.UnknownHostException()));
         handler.handle(claimed("del-1"));
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
@@ -1221,7 +1227,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
-        when(urlGuard.check(sub.getUrl())).thenThrow(new WebhookUrlGuard.HostResolutionException(
+        when(urlGuard.check(eq(sub.getUrl()), anyList())).thenThrow(new WebhookUrlGuard.HostResolutionException(
                 new java.net.UnknownHostException()));
 
         handler.handle(claimed("del-1"));
@@ -1243,13 +1249,13 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(urlGuard.check("https://example.com/webhook")).thenReturn(null);
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(urlGuard.check(eq("https://example.com/webhook"), anyList())).thenReturn(null);
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.SUCCESS);
-        verify(transport).deliver(any(), any(), any(), any());
+        verify(transport).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1261,7 +1267,7 @@ class DeliveryHandlerTest {
         Subscription sub = activeSubscription();
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
 
         handler.handle(claimed("del-1"));
 
@@ -1281,7 +1287,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(0);
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         doThrow(new RuntimeException("Redis down")).when(eventRepository).save(any());
 
         handler.handle(claimed("del-1"));
@@ -1305,7 +1311,7 @@ class DeliveryHandlerTest {
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, WebhookStatus.ACTIVE));
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         doThrow(new RuntimeException("Redis down")).when(eventRepository).save(any());
 
         handler.handle(claimed("del-1"));
@@ -1319,7 +1325,7 @@ class DeliveryHandlerTest {
     }
 
     @Test
-    void autoDisable_subscriptionStateFailureDoesNotMarkFailedOrEmitDisabledEvent() {
+    void autoDisable_checkpointsFailureAndDefersEventsUntilHealthIsAvailable() {
         Delivery delivery = pendingDelivery();
         delivery.setAttempts(5);
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
@@ -1328,7 +1334,7 @@ class DeliveryHandlerTest {
         sub.setConsecutiveFailures(9);
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         when(subscriptionRepository.finalizeDeliveryFailure(
                 eq("sub-1"), eq(claimed("del-1")), eq(delivery), any(), eq(10), any(), any(), anyBoolean()))
                 .thenThrow(new IllegalStateException("redis down"));
@@ -1341,26 +1347,52 @@ class DeliveryHandlerTest {
         verify(deliveryRepository, never()).updateOwned(any(), any());
         assertThat(counter(CyclesMetrics.SUBSCRIPTION_AUTO_DISABLED,
                 "tenant", "t-1", "reason", "consecutive_failures")).isZero();
-        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.PENDING);
+        assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        verify(deliveryRepository).checkpointTerminal(any(), any(), any());
     }
 
     @Test
-    void handle_eventWithoutTraceId_leavesDeliveryTraceIdNull() {
-        // Non-HTTP-originated events (e.g., sweepers) may lack trace_id.
-        // The dispatcher MUST NOT invent one at stamping time; the
-        // outbound traceparent gets a freshly-minted id via TraceContext
-        // but the persisted Delivery record stays null so downstream
-        // correlation isn't misattributed to a trace that never existed.
+    void aFailedTraceBindingDefersBeforeHttp() {
+        var delivery = pendingDelivery();
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(testEvent());
+        when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
+        when(deliveryRepository.bindTrace(any(), anyString())).thenReturn(null);
+        assertThatThrownBy(() -> handler.handle(claimed("del-1")))
+                .isInstanceOf(DeliveryHandler.RecoverableDeliveryException.class);
+        verifyNoInteractions(urlGuard, transport);
+    }
+
+    @Test
+    void aPersistentlyUnreadableSubscriptionKeepsItsCheckpointWithoutResendingOrRestaging() {
+        var delivery = pendingDelivery();
+        delivery.setStatus(DeliveryStatus.SUCCESS);
+        delivery.setCompletedAt(Instant.now());
+        delivery.setTerminalHealth(new Delivery.TerminalHealth("sub-1", "t-1", Instant.EPOCH, 0, null, null, false));
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(subscriptionRepository.finalizeDeliverySuccess(anyString(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("still unreadable"))
+                .thenReturn(new DeliverySuccessUpdate(true, true, true));
+        assertThatThrownBy(() -> handler.handle(claimed("del-1"))).hasMessage("still unreadable");
+        assertThat(handler.handle(claimed("del-1"))).isEqualTo(DeliveryQueueRepository.TenantPosition.RELEASE);
+        assertThat(delivery.getDispatchStartedAt()).isEqualTo(Instant.EPOCH);
+        verify(deliveryRepository, never()).checkpointTerminal(any(), any(), any());
+        verifyNoInteractions(transport, urlGuard, eventRepository);
+    }
+
+    @Test
+    void handle_eventWithoutTraceIdBindsFallbackBeforeSending() {
         Delivery delivery = pendingDelivery();
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         when(eventRepository.findById("evt-1")).thenReturn(testEvent()); // no trace_id
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
-        assertThat(delivery.getTraceId()).isNull();
+        assertThat(delivery.getTraceId()).matches("[0-9a-f]{32}");
+        verify(deliveryRepository).bindTrace(any(), eq(delivery.getTraceId()));
     }
 
     // --- Last-mile webhook ownership boundary (#209, WEBHOOK SUBSCRIPTION INVARIANT 2) ---
@@ -1385,7 +1417,7 @@ class DeliveryHandlerTest {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = {"t-2"})
+    @ValueSource(strings = {"", "  ", "t-2"})
     void missingOrMismatchedEventTenantFailsBeforeContactingTheEndpoint(String eventTenant) {
         var delivery = pendingDelivery();
         var event = testEvent();
@@ -1397,12 +1429,27 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
-        assertThat(delivery.getErrorMessage()).contains(eventTenant == null ? "missing tenant_id" : "ownership boundary");
+        assertThat(delivery.getErrorMessage()).contains(eventTenant == null || eventTenant.isBlank() ? "missing tenant_id" : "ownership boundary");
         verify(deliveryRepository).updateOwned(delivery, claimed("del-1"));
         verifyNoInteractions(urlGuard, transport);
         verify(subscriptionRepository, never()).getSigningSecret(anyString());
         assertThat(counter(CyclesMetrics.DELIVERY_BOUNDARY_SKIPPED,
                 "tenant", "t-1", "event_type", "tenant.created", "category", "tenant")).isOne();
+    }
+
+    @Test
+    void systemSubscriptionAlsoRejectsAnEventWithoutATenant() {
+        var delivery = pendingDelivery();
+        var event = testEvent();
+        event.setTenantId(null);
+        var sub = activeSubscription();
+        sub.setTenantId(null);
+        when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(eventRepository.findById("evt-1")).thenReturn(event);
+        when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
+        handler.handle(claimed("del-1"));
+        assertThat(delivery.getErrorMessage()).contains("missing tenant_id");
+        verifyNoInteractions(transport);
     }
 
     @Test
@@ -1423,7 +1470,7 @@ class DeliveryHandlerTest {
         verify(deliveryRepository).updateOwned(eq(delivery), eq(claimed("del-1")));
         // Never contacted the endpoint, never scheduled a retry, never touched
         // subscription health (a policy skip says nothing about endpoint health).
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
                 anyString(), any(), any(), any(), anyInt(), any(), any(), anyBoolean());
@@ -1448,7 +1495,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         verify(deliveryRepository, never()).updateOwnedAndScheduleRetry(any(), any(), anyLong(), anyBoolean());
     }
 
@@ -1473,7 +1520,7 @@ class DeliveryHandlerTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1485,12 +1532,12 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent()); // tenant.created
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.SUCCESS);
-        verify(transport).deliver(any(), any(), any(), any());
+        verify(transport).deliver(any(), any(), any(), any(), any());
         assertThat(counter(CyclesMetrics.DELIVERY_BOUNDARY_SKIPPED,
                 "tenant", "t-1", "event_type", "tenant.created", "category", "tenant"))
                 .isZero();
@@ -1507,12 +1554,12 @@ class DeliveryHandlerTest {
         sub.setTenantId("__system__");
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.SUCCESS);
-        verify(transport).deliver(any(), any(), any(), any());
+        verify(transport).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1525,12 +1572,12 @@ class DeliveryHandlerTest {
         sub.setTenantId(null);
         when(subscriptionRepository.findById("sub-1")).thenReturn(sub);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(successResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(successResult());
 
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.SUCCESS);
-        verify(transport).deliver(any(), any(), any(), any());
+        verify(transport).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1564,7 +1611,7 @@ class DeliveryHandlerTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
         assertThat(delivery.getErrorMessage()).contains("ownership boundary");
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
         // Reported signal reflects the reloaded (authoritative) event type.
         assertThat(counter(CyclesMetrics.DELIVERY_BOUNDARY_SKIPPED,
                 "tenant", "t-1", "event_type", "api_key.revoked", "category", "api_key"))
@@ -1592,7 +1639,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1609,7 +1656,7 @@ class DeliveryHandlerTest {
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.PENDING);
         verify(deliveryRepository, never()).updateOwned(any(), any());
-        verify(transport, never()).deliver(any(), any(), any(), any());
+        verify(transport, never()).deliver(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1621,7 +1668,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(TransportResult.builder()
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(TransportResult.builder()
                 .success(false).statusCode(0).latencyMs(-1).errorMessage(null).build());
         when(eventRepository.ackDispatcherEvent(anyString())).thenReturn(true);
 
@@ -1642,7 +1689,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         when(subscriptionRepository.finalizeDeliveryFailure(
                 anyString(), any(ClaimedDelivery.class), any(), any(), anyInt(), any(), any(), anyBoolean()))
                 .thenReturn(new TerminalFailureUpdate(false, false, true, 1, false, WebhookStatus.ACTIVE));
@@ -1660,7 +1707,7 @@ class DeliveryHandlerTest {
         when(eventRepository.findById("evt-1")).thenReturn(testEvent());
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(failureResult());
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(failureResult());
         when(subscriptionRepository.finalizeDeliveryFailure(
                 anyString(), any(ClaimedDelivery.class), any(), any(), anyInt(), any(), any(), anyBoolean()))
                 .thenReturn(new TerminalFailureUpdate(true, true, true, 11, true, null));
@@ -1684,7 +1731,7 @@ class DeliveryHandlerTest {
                 .build());
         when(subscriptionRepository.findById("sub-1")).thenReturn(subscription);
         when(subscriptionRepository.getSigningSecret("sub-1")).thenReturn("secret");
-        when(transport.deliver(any(), any(), any(), any())).thenReturn(TransportResult.builder()
+        when(transport.deliver(any(), any(), any(), any(), any())).thenReturn(TransportResult.builder()
                 .success(false).statusCode(600).latencyMs(1).errorMessage("HTTP 600").build());
 
         handler.handle(claimed("del-1"));

@@ -33,6 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class WebhookTransportTest {
 
+    private static final List<java.net.InetAddress> LOOPBACK = List.of(java.net.InetAddress.getLoopbackAddress());
     private HttpServer server;
     private int port;
     private WebhookTransport transport;
@@ -95,7 +96,7 @@ class WebhookTransportTest {
             }
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/ok"), null, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/ok"), null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isTrue();
         assertThat(result.getStatusCode()).isEqualTo(200);
@@ -110,7 +111,7 @@ class WebhookTransportTest {
             exchange.close();
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/created"), null, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/created"), null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isTrue();
         assertThat(result.getStatusCode()).isEqualTo(201);
@@ -123,7 +124,7 @@ class WebhookTransportTest {
             exchange.close();
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/bad"), null, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/bad"), null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isEqualTo(400);
@@ -137,7 +138,7 @@ class WebhookTransportTest {
             exchange.close();
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/error"), null, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/error"), null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isEqualTo(500);
@@ -150,7 +151,7 @@ class WebhookTransportTest {
             exchange.close();
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/redirect"), null, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/redirect"), null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isEqualTo(300);
@@ -172,7 +173,7 @@ class WebhookTransportTest {
             }
         });
 
-        TransportResult result = transport.deliver(testEvent(), testSubscription("/signed"), secret, null);
+        TransportResult result = transport.deliver(testEvent(), testSubscription("/signed"), secret, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isTrue();
         assertThat(capturedSignature.get()).isNotNull();
@@ -193,7 +194,7 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/unsigned"), null, null);
+        transport.deliver(testEvent(), testSubscription("/unsigned"), null, null, LOOPBACK);
 
         assertThat(capturedSignature.get()).isNull();
     }
@@ -210,7 +211,7 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/blank"), "   ", null);
+        transport.deliver(testEvent(), testSubscription("/blank"), "   ", null, LOOPBACK);
 
         assertThat(capturedSignature.get()).isNull();
     }
@@ -230,7 +231,7 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/headers"), null, null);
+        transport.deliver(testEvent(), testSubscription("/headers"), null, null, LOOPBACK);
 
         assertThat(capturedHeaders.get("Content-Type")).isEqualTo("application/json");
         assertThat(capturedHeaders.get("User-Agent")).startsWith("cycles-server-events/");
@@ -253,7 +254,7 @@ class WebhookTransportTest {
         Subscription sub = testSubscription("/custom");
         sub.setHeaders(Map.of("X-Custom-Header", "custom-value"));
 
-        transport.deliver(testEvent(), sub, null, null);
+        transport.deliver(testEvent(), sub, null, null, LOOPBACK);
 
         assertThat(capturedCustom.get()).isEqualTo("custom-value");
     }
@@ -280,7 +281,7 @@ class WebhookTransportTest {
                 "X-Cycles-Signature", "sha256=attacker",
                 "X-Custom-Header", "custom-value"));
 
-        transport.deliver(testEvent(), sub, "real-secret", null);
+        transport.deliver(testEvent(), sub, "real-secret", null, LOOPBACK);
 
         assertThat(capturedContentType.get()).containsExactly("application/json");
         assertThat(capturedSignature.get()).hasSize(1);
@@ -293,7 +294,7 @@ class WebhookTransportTest {
     void invalidCustomHeaderKeepsItsValueOutOfDiagnostics(org.springframework.boot.test.system.CapturedOutput output) {
         Subscription sub = testSubscription("/headers");
         sub.setHeaders(Map.of("Authorization", "private-value\n"));
-        TransportResult result = transport.deliver(testEvent(), sub, null, null);
+        TransportResult result = transport.deliver(testEvent(), sub, null, null, LOOPBACK);
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.wasDispatched()).isFalse();
         assertThat(result.getErrorMessage()).isEqualTo("Invalid custom webhook header: Authorization");
@@ -313,7 +314,7 @@ class WebhookTransportTest {
         });
         var shortDeadline = new WebhookTransport(objectMapper, payloadSigner, traceContext, 1, 1, null);
         try {
-            var result = shortDeadline.deliver(testEvent(), testSubscription("/no-headers"), null, null);
+            var result = shortDeadline.deliver(testEvent(), testSubscription("/no-headers"), null, null, LOOPBACK);
             assertThat(result.getStatusCode()).isZero();
             assertThat(result.getErrorMessage()).isEqualTo("Webhook response timed out");
             assertThat(result.wasDispatched()).isTrue();
@@ -339,7 +340,7 @@ class WebhookTransportTest {
         var shortDeadline = new WebhookTransport(objectMapper, payloadSigner, traceContext, 1, 1, null);
         try (var executor = Executors.newSingleThreadExecutor()) {
             var result = executor.submit(() -> shortDeadline.deliver(
-                    testEvent(), testSubscription("/slow-body"), null, null));
+                    testEvent(), testSubscription("/slow-body"), null, null, LOOPBACK));
             try {
                 assertThat(headersSent.await(3, TimeUnit.SECONDS)).isTrue();
                 var delivery = result.get(3, TimeUnit.SECONDS);
@@ -352,6 +353,59 @@ class WebhookTransportTest {
     }
 
     @Test
+    void connectsToApprovedAddressWhileKeepingTheSubscriptionHost() {
+        var seenHost = new AtomicReference<String>();
+        server.createContext("/pinned", exchange -> {
+            seenHost.set(exchange.getRequestHeaders().getFirst("Host"));
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        var sub = testSubscription("/pinned");
+        sub.setUrl("http://approved.invalid:" + port + "/pinned");
+        var result = transport.deliver(testEvent(), sub, null, null, LOOPBACK);
+        assertThat(result.getStatusCode()).isEqualTo(204);
+        assertThat(seenHost.get()).isEqualTo("approved.invalid:" + port);
+        assertThat(transport.deliver(testEvent(), sub, null, null, List.of()).wasDispatched()).isFalse();
+    }
+
+    @Test
+    void numericOriginsMustMatchAnApprovedAddress() throws Exception {
+        var sub = testSubscription("/literal");
+        var different = List.of(java.net.InetAddress.getByName("192.0.2.7"));
+        for (String literal : List.of("127.0.0.1", "[::1]")) {
+            sub.setUrl("http://" + literal + ":" + port + "/literal");
+            var result = transport.deliver(testEvent(), sub, null, null, different);
+            assertThat(result.getErrorMessage()).contains("approved destination");
+            assertThat(result.wasDispatched()).isFalse();
+        }
+        server.createContext("/literal", exchange -> {
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        sub.setUrl("http://127.0.0.1:" + port + "/literal");
+        assertThat(transport.deliver(testEvent(), sub, null, null, LOOPBACK).isSuccess()).isTrue();
+    }
+
+    @Test
+    void twoPostsForTheSameDeliveryUseThePersistedTraceAndFreshSpans() {
+        var traces = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var parents = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/retry", exchange -> {
+            traces.add(exchange.getRequestHeaders().getFirst("X-Cycles-Trace-Id"));
+            parents.add(exchange.getRequestHeaders().getFirst("traceparent"));
+            exchange.sendResponseHeaders(503, -1);
+            exchange.close();
+        });
+        var delivery = Delivery.builder().traceId("a".repeat(32)).build();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(transport.deliver(testEvent(), testSubscription("/retry"), "test", delivery, LOOPBACK)
+                    .getStatusCode()).isEqualTo(503);
+        }
+        assertThat(traces).containsExactly(delivery.getTraceId(), delivery.getTraceId());
+        assertThat(parents).doesNotHaveDuplicates();
+    }
+
+    @Test
     void deliver_connectionRefused() {
         Subscription sub = Subscription.builder()
                 .subscriptionId("sub-1")
@@ -359,7 +413,7 @@ class WebhookTransportTest {
                 .status(WebhookStatus.ACTIVE)
                 .build();
 
-        TransportResult result = transport.deliver(testEvent(), sub, null, null);
+        TransportResult result = transport.deliver(testEvent(), sub, null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isEqualTo(0);
@@ -380,7 +434,7 @@ class WebhookTransportTest {
         Subscription sub = testSubscription("/null-headers");
         sub.setHeaders(null);
 
-        TransportResult result = transport.deliver(testEvent(), sub, null, null);
+        TransportResult result = transport.deliver(testEvent(), sub, null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isTrue();
     }
@@ -401,7 +455,7 @@ class WebhookTransportTest {
         Event e = testEvent();
         e.setTraceId("0123456789abcdef0123456789abcdef");
 
-        transport.deliver(e, testSubscription("/trace"), null, null);
+        transport.deliver(e, testSubscription("/trace"), null, null, LOOPBACK);
 
         assertThat(captured.get("X-Cycles-Trace-Id")).isEqualTo("0123456789abcdef0123456789abcdef");
         assertThat(captured.get("traceparent"))
@@ -427,7 +481,7 @@ class WebhookTransportTest {
 
         Event event = testEvent().withTraceId(sourceId);
         var delivery = Delivery.builder().traceparentInboundValid(true).traceFlags("00").build();
-        assertThat(transport.deliver(event, testSubscription("/mint"), "test-secret", delivery).isSuccess()).isTrue();
+        assertThat(transport.deliver(event, testSubscription("/mint"), "test-secret", delivery, LOOPBACK).isSuccess()).isTrue();
         assertThat(event.getTraceId()).isEqualTo(sourceId);
 
         assertThat(captured.get("X-Cycles-Trace-Id")).matches("^[0-9a-f]{32}$");
@@ -455,7 +509,7 @@ class WebhookTransportTest {
         Event e = testEvent();
         e.setRequestId("req-abc-123");
 
-        transport.deliver(e, testSubscription("/req"), null, null);
+        transport.deliver(e, testSubscription("/req"), null, null, LOOPBACK);
 
         assertThat(captured.get()).isEqualTo("req-abc-123");
     }
@@ -472,7 +526,7 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/no-req"), null, null);
+        transport.deliver(testEvent(), testSubscription("/no-req"), null, null, LOOPBACK);
 
         assertThat(captured.get()).isNull();
     }
@@ -488,14 +542,14 @@ class WebhookTransportTest {
         Event event = testEvent();
         event.setRequestId(" ");
 
-        transport.deliver(event, testSubscription("/blank-req"), null, null);
+        transport.deliver(event, testSubscription("/blank-req"), null, null, LOOPBACK);
 
         assertThat(captured.get()).isNull();
     }
 
     @Test
     void deliverNullInputsReturnsFailureWithNullSafeDiagnostics() {
-        TransportResult result = transport.deliver(null, null, null, null);
+        TransportResult result = transport.deliver(null, null, null, null, LOOPBACK);
 
         assertThat(result.isSuccess()).isFalse();
         assertThat(result.getStatusCode()).isZero();
@@ -506,7 +560,7 @@ class WebhookTransportTest {
         Thread.currentThread().interrupt();
         try {
             TransportResult result = transport.deliver(
-                    testEvent(), testSubscription("/interrupted"), null, Delivery.builder().build());
+                    testEvent(), testSubscription("/interrupted"), null, Delivery.builder().build(), LOOPBACK);
 
             assertThat(result.isSuccess()).isFalse();
             assertThat(Thread.currentThread().isInterrupted()).isTrue();
@@ -537,7 +591,7 @@ class WebhookTransportTest {
                 .traceFlags("00") // upstream explicitly chose sampled=0
                 .build();
 
-        transport.deliver(e, testSubscription("/flags-honor"), null, delivery);
+        transport.deliver(e, testSubscription("/flags-honor"), null, delivery, LOOPBACK);
 
         assertThat(captured.get())
                 .matches("^00-0123456789abcdef0123456789abcdef-[0-9a-f]{16}-00$");
@@ -564,7 +618,7 @@ class WebhookTransportTest {
                 .traceFlags("00") // MUST be ignored because inbound was invalid
                 .build();
 
-        transport.deliver(e, testSubscription("/flags-default"), null, delivery);
+        transport.deliver(e, testSubscription("/flags-default"), null, delivery, LOOPBACK);
 
         assertThat(captured.get()).endsWith("-01");
     }
@@ -582,7 +636,7 @@ class WebhookTransportTest {
             }
         });
 
-        transport.deliver(testEvent(), testSubscription("/null-delivery"), null, null);
+        transport.deliver(testEvent(), testSubscription("/null-delivery"), null, null, LOOPBACK);
 
         assertThat(captured.get()).endsWith("-01");
     }

@@ -105,7 +105,7 @@ public class DeliveryQueueRepository {
               if redis.call('TYPE', key).ok ~= 'string' then return false end
               local ok, row = pcall(cjson.decode, redis.call('GET', key))
               return ok and type(row) == 'table' and (row.status == 'SUCCESS' or row.status == 'FAILED')
-                     and not redis.call('LPOS', sending, id)
+                     and not row._terminal_health and not redis.call('LPOS', sending, id)
             end
             local function order_available(index, fifo)
               if not fifo then return true end
@@ -731,7 +731,7 @@ public class DeliveryQueueRepository {
                       local raw = redis.call('GET', KEYS[6])
                       if not raw then return 0 end
                       local ok, delivery = pcall(cjson.decode, raw)
-                      if not ok or type(delivery) ~= 'table' or delivery.status ~= 'RETRYING' then return 0 end
+                      if not ok or type(delivery) ~= 'table' or (delivery.status ~= 'RETRYING' and not delivery._terminal_health) then return 0 end
                     end
                     if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
                     local lane, successor = prepare_finish(ARGV[4], KEYS[7], KEYS[8], ARGV[1], KEYS[9])

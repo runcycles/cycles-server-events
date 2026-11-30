@@ -39,12 +39,8 @@ import java.util.regex.Pattern;
  * This delivery-side parser is deliberately stricter for malformed CIDRs:
  * an indeterminate blocklist is rejected rather than partially ignored.
  *
- * <p><strong>Known DNS-rebinding TOCTOU:</strong> this guard resolves the host
- * to validate every returned address, then {@code HttpClient} resolves the host
- * again while connecting. Re-validating immediately before delivery narrows but
- * does not eliminate that gap. A complete fix requires a transport or egress
- * proxy that pins the connection to a validated address; that is out of scope
- * for this guard and remains documented in AUDIT.md.
+ * <p>The transport uses the approved addresses from this check for the connection.
+ * TLS and the Host header still use the subscription hostname.
  *
  * <p>Returns a violation reason string, or {@code null} when the URL is
  * allowed. An unresolvable host raises a retryable failure before transport.
@@ -60,7 +56,7 @@ public class WebhookUrlGuard {
     private static final List<CidrRange> BASELINE_BLOCKED_RANGES = List.of(
             "0.0.0.0/8", "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
             "192.168.0.0/16", "169.254.0.0/16", "fe80::/10", "fc00::/7",
-            "100.64.0.0/10")
+            "100.64.0.0/10", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "::/96")
             .stream()
             .map(CidrRange::parse)
             .toList();
@@ -81,6 +77,10 @@ public class WebhookUrlGuard {
 
     /** @return violation reason, or {@code null} when the URL passes the current config. */
     public String check(String url) {
+        return check(url, new ArrayList<>());
+    }
+
+    public String check(String url, List<InetAddress> approved) {
         if (url == null || url.isBlank()) {
             return "URL is required";
         }
@@ -119,7 +119,9 @@ public class WebhookUrlGuard {
             }
         }
         try {
-            InetAddress[] addresses = InetAddress.getAllByName(host);
+            // Use the transport's canonical hostname, including its spelling of IP literals.
+            String connectionHost = okhttp3.HttpUrl.get(url).host();
+            InetAddress[] addresses = InetAddress.getAllByName(connectionHost);
             for (InetAddress addr : addresses) {
                 // The unspecified address is never a valid remote webhook
                 // destination. Enforce this semantic invariant even if a
@@ -133,6 +135,9 @@ public class WebhookUrlGuard {
                     }
                 }
             }
+            approved.addAll(List.of(addresses));
+        } catch (IllegalArgumentException malformed) {
+            return "Malformed URL";
         } catch (UnknownHostException e) {
             throw new HostResolutionException(e);
         }

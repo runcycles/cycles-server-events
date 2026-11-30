@@ -330,11 +330,13 @@ class DeliveryRepositoryTest {
                 argThat((java.util.List<String> args) -> args.get(6).equals("omit") && args.getLast().equals("sub")));
     }
 
-    @Test
-    void keyPermissionFallbackPropagatesARejectionOfTheRequiredDeliveryKeys() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"NOPERM No permissions to access a key",
+            "NOPERM this user has no permissions to access one of the keys used as arguments"})
+    void keyPermissionFallbackPropagatesARejectionOfTheRequiredDeliveryKeys(String message) {
         var row = Delivery.builder().deliveryId("del").subscriptionId("sub").status(DeliveryStatus.RETRYING).build();
         var claim = new ClaimedDelivery("del", "owner");
-        var denied = new JedisAccessControlException("NOPERM No permissions to access a key");
+        var denied = new JedisAccessControlException(message);
         when(jedis.get("webhook:sub")).thenReturn("{}");
         when(jedis.eval(anyString(), anyList(), anyList())).thenThrow(denied);
 
@@ -369,6 +371,38 @@ class DeliveryRepositoryTest {
         verify(readConnection).close();
         verify(jedis).eval(anyString(), anyList(), argThat((java.util.List<String> args) ->
                 args.get(6).equals("omit") && args.getLast().equals("old")));
+    }
+
+    @Test
+    void traceBindingRequiresAnUnchangedOwnedRowAndKeepsAnExistingValidTrace() {
+        var claim = new ClaimedDelivery("del", "owner", DeliveryQueueRepository.Stage.SEND, "sub");
+        String original = "a".repeat(32);
+        String candidate = "b".repeat(32);
+        when(jedis.get("delivery:del")).thenReturn(null, "{bad", "{\"trace_id\":\"" + original + "\"}");
+        assertThat(repository.bindTrace(claim, candidate)).isNull();
+        assertThatThrownBy(() -> repository.bindTrace(claim, candidate)).isInstanceOf(CorruptDeliveryRecordException.class);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L, 0L, -6L);
+        assertThat(repository.bindTrace(claim, candidate)).isEqualTo(original);
+        assertThat(repository.bindTrace(claim, candidate)).isNull();
+        assertThatThrownBy(() -> repository.bindTrace(claim, candidate))
+                .isInstanceOf(DeliveryQueueRepository.DeliveryTargetChangedException.class);
+        when(jedis.get("delivery:del")).thenReturn("{}");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
+        assertThat(repository.bindTrace(claim, candidate)).isEqualTo(candidate);
+    }
+
+    @Test
+    void terminalCheckpointRequiresATerminalStatusAndSkipsOutboxAfterClaimLoss() {
+        var claim = new ClaimedDelivery("del", "owner");
+        var row = Delivery.builder().deliveryId("del").status(DeliveryStatus.RETRYING).build();
+        var health = new Delivery.TerminalHealth("sub", "tenant", null, 0, null, null, false);
+        assertThatThrownBy(() -> repository.checkpointTerminal(row, claim, health)).isInstanceOf(IllegalArgumentException.class);
+        row.setStatus(DeliveryStatus.FAILED);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(-1L, 1L);
+        assertThat(repository.checkpointTerminal(row, claim, health)).isFalse();
+        row.setStatus(DeliveryStatus.SUCCESS);
+        assertThat(repository.checkpointTerminal(row, claim, health)).isTrue();
+        verify(jedis, times(2)).eval(anyString(), anyList(), anyList());
     }
 
     @Test
