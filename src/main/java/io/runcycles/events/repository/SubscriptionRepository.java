@@ -20,6 +20,7 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 
 import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.Instant;
 
 @Repository
@@ -27,6 +28,7 @@ public class SubscriptionRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(SubscriptionRepository.class);
     static final int MAX_CAS_ATTEMPTS = 128;
+    private static final Duration HEALTH_CLOCK_SKEW = Duration.ofMinutes(5);
 
     private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
@@ -329,7 +331,9 @@ public class SubscriptionRepository {
 
     static void putLatestTimestamp(ObjectMapper objectMapper, ObjectNode row, String field, Instant occurredAt) {
         Instant stored = readTimestamp(objectMapper, row.get(field));
-        if (stored == null || occurredAt.isAfter(stored)) row.put(field, occurredAt.toString());
+        if (stored == null || occurredAt.isAfter(stored) || stored.isAfter(Instant.now().plus(HEALTH_CLOCK_SKEW))) {
+            row.put(field, occurredAt.toString());
+        }
     }
 
     private ObjectNode requireObject(String json) throws Exception {

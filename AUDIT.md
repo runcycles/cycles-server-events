@@ -1,5 +1,18 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Retry persistence, subscription health, and protocol review
+
+- An unavailable subscription health update can no longer discard a dispatched retry. The worker reloads a conflicting subscription snapshot once, then commits the delivery attempt, schedule, and claim transition under the original owner and target checks. Redis regressions exercise a malformed or mistyped subscription after HTTP, concurrent admin edits, and subscription ACL restrictions.
+- The governance Event schema requires a string tenant_id and identifies system events with __system__. A concrete tenant's queued delivery with a missing source tenant records that reason and fails before transport. Handler tests cover both a missing tenant and a different tenant.
+- Stored last_triggered_at, last_success_at, and last_failure_at values over five minutes ahead of the worker clock are repaired on the next relevant write. Tests cover a year-9999 value, small positive skew, and a delayed older update.
+- The worker logs whether a target change returned the delivery to admission. A separate counter records transport results discarded after a target change, including an acknowledgement from the original endpoint. Tests exercise retryable failure, terminal failure, success, and stale readmission.
+- Reviewing the outbound tracing contract also identified all-zero trace IDs passing through to receivers. A loopback HTTP test now verifies that absent, malformed, and all-zero source IDs produce a valid matching ID in the signed event body and both headers. The stored source event keeps its original value.
+- The evidence worker rejects duplicate JSON properties and multiple top-level values before signing. A regression checks that these records reach the dead-letter queue without emitting an envelope. The bundled evidence contract matches upstream 0.2.2, which documents the existing exclusion of volatile `remaining_ttl_ms` from reserve evidence.
+
+The Event model has all properties in governance revision 0.1.25.44. Its 51 event types and seven categories match the YAML vocabulary. The review used protocol commit `c02386da53176ab51be2aafc7b7a7d7c62cfa13c`.
+
+Local `mvn -B clean verify` passed all 593 tests with 96.92% line and 95.37% branch coverage. The clean Docker-backed `integration-tests` build passed all 687 tests with 98.06% line and 96.23% branch coverage.
+
 ## 2026-11-30 — Release preparation for 0.1.25.28
 
 The Maven revision and load-test default image now identify the same release. The release notes cover ordered admission, concurrent senders, and dispatch recovery from PRs #187, #188, and #189. The upgrade procedure lists the Redis ACL changes and the worker cutover sequence.

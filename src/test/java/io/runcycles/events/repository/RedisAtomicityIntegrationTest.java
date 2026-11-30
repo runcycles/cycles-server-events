@@ -3,6 +3,7 @@ package io.runcycles.events.repository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.runcycles.events.config.CryptoService;
@@ -45,12 +46,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 @Testcontainers
@@ -379,14 +383,14 @@ class RedisAtomicityIntegrationTest {
             assertThat(moving.subscriptionId()).isEqualTo("old");
             assertThat(busy.subscriptionId()).isEqualTo("new");
             jedis.set("delivery:moving", "{\"subscription_id\":\"new\"}");
-            queue.requeueChangedTarget(moving);
+            assertThat(queue.requeueChangedTarget(moving)).isTrue();
             assertThat(queue.enqueueForSend(queue.claimPending(1), "1")).isFalse();
             assertThat(queue.claimReady()).isNull();
             assertThat(queue.ack(busy)).isTrue();
             var replacement = queue.claimReady();
             assertThat(replacement.deliveryId()).isEqualTo("moving");
             assertThat(replacement.subscriptionId()).isEqualTo("new");
-            queue.requeueChangedTarget(moving);
+            assertThat(queue.requeueChangedTarget(moving)).isFalse();
             assertThat(queue.claimReady()).isNull();
             assertThat(queue.ack(replacement)).isTrue();
         }
@@ -803,7 +807,9 @@ class RedisAtomicityIntegrationTest {
                     assertThat(Instant.parse(saved.path("last_triggered_at").asText())).isBetween(before, Instant.now());
                     ((com.fasterxml.jackson.databind.node.ObjectNode) saved).put("last_triggered_at", "2099-01-01T00:00:00Z");
                     jedis.set(key, saved.toString(), redis.clients.jedis.params.SetParams.setParams().keepttl());
-                } else assertThat(saved.path("last_triggered_at").asText()).isEqualTo("2099-01-01T00:00:00Z");
+                } else {
+                    assertThat(Instant.parse(saved.path("last_triggered_at").asText())).isBetween(before, Instant.now());
+                }
                 assertThat(saved.path("consecutive_failures").asInt()).isEqualTo(3);
                 assertThat(saved.path("n").asLong()).isEqualTo(9007199254740993L);
                 assertThat(saved.path("labels").isArray()).isTrue();
@@ -1260,7 +1266,8 @@ class RedisAtomicityIntegrationTest {
     void retargetInsideHttpAttemptPreservesRowAndReadmitsOnEveryOutcome(int status, int retries) throws Exception {
         var queue = new DeliveryQueueRepository(pool);
         var store = new DeliveryRepository(pool, mapper);
-        var metrics = new CyclesMetrics(new SimpleMeterRegistry(), true);
+        var registry = new SimpleMeterRegistry();
+        var metrics = new CyclesMetrics(registry, true);
         var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
         var transport = mock(Transport.class);
         var handler = new DeliveryHandler(store, new EventRepository(pool, mapper),
@@ -1287,6 +1294,9 @@ class RedisAtomicityIntegrationTest {
             queue.enqueueForSend(queue.claimPending(1), "tenant");
             var send = queue.claimReady();
             assertThat(handler.handle(send)).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
+            assertThat(registry.get(CyclesMetrics.DELIVERY_RETARGETED_RESULT)
+                    .tag("status_code_family", status == 204 ? "2xx" : "5xx").counter().count()).isEqualTo(1);
+            assertThat(registry.find(CyclesMetrics.DELIVERY_SUCCESS).counter()).isNull();
             assertThat(queue.ack(send)).isFalse();
             assertThat(db.get("delivery:moving")).isEqualTo(mapper.writeValueAsString(row));
             assertThat(db.get("webhook:old")).isEqualTo(webhook);
@@ -1296,6 +1306,123 @@ class RedisAtomicityIntegrationTest {
             var current = queue.claimReady();
             assertThat(current.subscriptionId()).isEqualTo("new");
             assertThat(queue.ack(current)).isTrue();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{broken", "[]", "{} {}", "wrong-type"})
+    void brokenHealthSnapshotDuringHttpCannotResetTheRetryBudget(String damage) throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var store = new DeliveryRepository(pool, mapper);
+        var metrics = new CyclesMetrics(new SimpleMeterRegistry(), true);
+        var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
+        var transport = mock(Transport.class);
+        var handler = new DeliveryHandler(store, new EventRepository(pool, mapper), subscriptions, queue,
+                transport, metrics, new EventPayloadValidator(metrics), mock(WebhookUrlGuard.class), 86_400_000);
+        try (var db = pool.getResource()) {
+            String webhook = "{\"subscription_id\":\"sub\",\"tenant_id\":\"__system__\",\"status\":\"ACTIVE\","
+                    + "\"url\":\"https://example.test\",\"retry_policy\":{\"max_retries\":1,\"initial_delay_ms\":100}}";
+            db.set("webhook:sub", webhook);
+            db.set("webhook:secret:sub", "test");
+            var row = Delivery.builder().deliveryId("del").eventId("evt").eventType("tenant.created")
+                    .subscriptionId("sub").attemptedAt(Instant.now()).attempts(0).status(DeliveryStatus.PENDING).build();
+            db.set("delivery:del", mapper.writeValueAsString(row));
+            db.set("event:evt", mapper.writeValueAsString(Event.builder().eventId("evt").eventType("tenant.created")
+                    .category("tenant").tenantId("tenant").timestamp(Instant.now())
+                    .data(Map.of("tenant_id", "tenant", "new_status", "ACTIVE")).build()));
+            var failed = TransportResult.builder().statusCode(503).latencyMs(1).build();
+            when(transport.deliver(any(), any(), anyString(), any())).thenAnswer(call -> {
+                if ("wrong-type".equals(damage)) {
+                    db.del("webhook:sub");
+                    db.rpush("webhook:sub", "under repair");
+                } else {
+                    db.set("webhook:sub", damage);
+                }
+                return failed;
+            }).thenReturn(failed);
+            db.lpush("dispatch:pending", "del");
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            var first = queue.claimReady();
+            assertThat(handler.handle(first)).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
+            var retry = store.findById("del");
+            assertThat(retry.getStatus()).isEqualTo(DeliveryStatus.RETRYING);
+            assertThat(retry.getAttempts()).isOne();
+            assertThat(db.zscore("dispatch:retry", "del")).isEqualTo((double) retry.getNextRetryAt().toEpochMilli());
+            assertThat(queue.ack(first)).isFalse();
+            if ("wrong-type".equals(damage)) assertThat(db.lindex("webhook:sub", 0)).isEqualTo("under repair");
+            else assertThat(db.get("webhook:sub")).isEqualTo(damage);
+            db.set("webhook:sub", webhook);
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() ->
+                    assertThat(queue.popRetryReady(System.currentTimeMillis(), 1)).containsExactly("del"));
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            var second = queue.claimReady();
+            assertThat(queue.ack(second, handler.handle(second))).isTrue();
+            assertThat(store.findById("del").getAttempts()).isEqualTo(2);
+            assertThat(store.findById("del").getStatus()).isEqualTo(DeliveryStatus.FAILED);
+            assertThat(db.zcard("dispatch:retry")).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void subscriptionKeyPermissionsDoNotBlockAnOwnedRetry(boolean canRead) throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            db.aclSetUser("retry-test", "on", ">fixture", "+@all", "~delivery:*", "~dispatch:*");
+            if (canRead) db.aclSetUser("retry-test", "%R~webhook:*");
+            var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user("retry-test").password("fixture").build();
+            try (var limited = new JedisPool(new redis.clients.jedis.HostAndPort(REDIS.getHost(), REDIS.getMappedPort(6379)), config)) {
+                var store = new DeliveryRepository(limited, mapper);
+                db.set("webhook:sub", "{\"status\":\"ACTIVE\"}");
+                var row = Delivery.builder().deliveryId("limited").subscriptionId("sub").eventId("evt")
+                        .status(DeliveryStatus.PENDING).attemptedAt(Instant.now()).build();
+                db.set("delivery:limited", mapper.writeValueAsString(row));
+                db.lpush("dispatch:pending", "limited");
+                queue.enqueueForSend(queue.claimPending(1), "tenant");
+                var send = queue.claimReady();
+                row.setStatus(DeliveryStatus.RETRYING);
+                row.setAttempts(1);
+                assertThat(store.updateOwnedAndScheduleRetry(row, send, 100, true)).isTrue();
+                assertThat(store.findById("limited").getAttempts()).isOne();
+                assertThat(db.zscore("dispatch:retry", "limited")).isEqualTo(100d);
+                assertThat(db.get("webhook:sub")).isEqualTo("{\"status\":\"ACTIVE\"}");
+                assertThat(queue.ack(send)).isFalse();
+            } finally {
+                db.aclDelUser("retry-test");
+            }
+        }
+    }
+
+    @Test
+    void repeatedConcurrentHealthEditsPreserveTheLastAdminWriteAndCommitTheRetry() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var racingMapper = spy(mapper);
+        var store = new DeliveryRepository(pool, racingMapper);
+        try (var db = pool.getResource()) {
+            var row = Delivery.builder().deliveryId("racing").eventId("evt").subscriptionId("sub")
+                    .attemptedAt(Instant.now()).status(DeliveryStatus.PENDING).attempts(0).build();
+            db.set("delivery:racing", mapper.writeValueAsString(row));
+            db.set("webhook:sub", "{}");
+            var revisions = new AtomicInteger();
+            doAnswer(call -> {
+                db.set("webhook:sub", "{\"revision\":" + revisions.incrementAndGet() + "}");
+                return call.callRealMethod();
+            }).when(racingMapper).writeValueAsString(any(ObjectNode.class));
+            db.lpush("dispatch:pending", "racing");
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            var send = queue.claimReady();
+            row.setStatus(DeliveryStatus.RETRYING);
+            row.setAttempts(1);
+            row.setNextRetryAt(Instant.now().plusSeconds(1));
+            long due = row.getNextRetryAt().toEpochMilli();
+            assertThat(store.updateOwnedAndScheduleRetry(row, send, due, true)).isTrue();
+            assertThat(revisions.get()).isEqualTo(2);
+            assertThat(db.get("webhook:sub")).isEqualTo("{\"revision\":2}");
+            assertThat(db.zscore("dispatch:retry", "racing")).isEqualTo((double) due);
+            assertThat(store.findById("racing").getAttempts()).isOne();
+            assertThat(queue.ack(send)).isFalse();
+            assertThat(store.updateOwnedAndScheduleRetry(row, send, due + 1000, true)).isFalse();
+            assertThat(db.zscore("dispatch:retry", "racing")).isEqualTo((double) due);
         }
     }
 

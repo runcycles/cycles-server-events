@@ -946,8 +946,8 @@ public class DeliveryQueueRepository {
     }
 
     /** A repaired target joins both destination queues as a new admission. */
-    public void requeueChangedTarget(ClaimedDelivery claim) {
-        finishClaim(claim, "REROUTE");
+    public boolean requeueChangedTarget(ClaimedDelivery claim) {
+        return finishClaim(claim, "REROUTE");
     }
 
     /** Reissue a stale send at the head of its own tenant queue. */

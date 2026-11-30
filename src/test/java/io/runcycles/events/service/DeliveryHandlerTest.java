@@ -17,9 +17,14 @@ import io.runcycles.events.validation.EventPayloadValidator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.time.Instant;
 import java.util.List;
@@ -263,9 +268,9 @@ class DeliveryHandlerTest {
         return new ClaimedDelivery(deliveryId, "claim-token");
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.NullSource
-    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 503})
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = {0, 503})
     void handle_recoveredRetryBeforeBackoffRestoresScheduleWithoutSending(Integer responseStatus) {
         Delivery delivery = pendingDelivery();
         delivery.setStatus(DeliveryStatus.RETRYING);
@@ -1176,13 +1181,19 @@ class DeliveryHandlerTest {
         assertThat(counter(CyclesMetrics.SECURITY_CONFIG_INDETERMINATE)).isEqualTo(1.0);
     }
 
-    @Test
-    void changedTargetReentersReservationSelectionBeforeTransport() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @ExtendWith(OutputCaptureExtension.class)
+    void changedTargetReportsItsFencedReadmissionOutcome(boolean accepted,
+            CapturedOutput output) {
         var delivery = pendingDelivery();
         var claim = new ClaimedDelivery("del-1", "owner", DeliveryQueueRepository.Stage.SEND, "original");
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
+        when(queueRepository.requeueChangedTarget(claim)).thenReturn(accepted);
         assertThat(handler.handle(claim)).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
         verify(queueRepository).requeueChangedTarget(claim);
+        assertThat(output.toString()).contains(accepted ? "delivery returned to admission" : "readmission rejected");
+        assertThat(registry.find(CyclesMetrics.DELIVERY_RETARGETED_RESULT).counter()).isNull();
         verifyNoInteractions(eventRepository, subscriptionRepository, transport);
     }
 
@@ -1372,11 +1383,13 @@ class DeliveryHandlerTest {
         return d;
     }
 
-    @Test
-    void tenantEventForADifferentOwnerFailsBeforeContactingTheEndpoint() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"t-2"})
+    void missingOrMismatchedEventTenantFailsBeforeContactingTheEndpoint(String eventTenant) {
         var delivery = pendingDelivery();
         var event = testEvent();
-        event.setTenantId("t-2");
+        event.setTenantId(eventTenant);
         when(deliveryRepository.findById("del-1")).thenReturn(delivery);
         when(eventRepository.findById("evt-1")).thenReturn(event);
         when(subscriptionRepository.findById("sub-1")).thenReturn(activeSubscription());
@@ -1384,6 +1397,7 @@ class DeliveryHandlerTest {
         handler.handle(claimed("del-1"));
 
         assertThat(delivery.getStatus()).isEqualTo(DeliveryStatus.FAILED);
+        assertThat(delivery.getErrorMessage()).contains(eventTenant == null ? "missing tenant_id" : "ownership boundary");
         verify(deliveryRepository).updateOwned(delivery, claimed("del-1"));
         verifyNoInteractions(urlGuard, transport);
         verify(subscriptionRepository, never()).getSigningSecret(anyString());

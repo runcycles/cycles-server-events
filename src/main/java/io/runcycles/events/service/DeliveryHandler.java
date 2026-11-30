@@ -97,7 +97,13 @@ public class DeliveryHandler {
         try {
             return handleOwned(claim);
         } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
-            queueRepository.requeueChangedTarget(claim);
+            if (queueRepository.requeueChangedTarget(claim)) {
+                LOG.info("Webhook target changed, delivery returned to admission: delivery_id={} previous_subscription_id={}",
+                        safe(claim.deliveryId()), safe(claim.subscriptionId()));
+            } else {
+                LOG.warn("Webhook target changed, readmission rejected for stale or missing claim: delivery_id={} previous_subscription_id={}",
+                        safe(claim.deliveryId()), safe(claim.subscriptionId()));
+            }
             return TenantPosition.CLAIM_RESOLVED;
         }
     }
@@ -201,7 +207,8 @@ public class DeliveryHandler {
                     safe(event.getCategory()), safe(sub.getSubscriptionId()), safe(event.getTenantId()),
                     safe(sub.getTenantId()), safe(effectiveTraceId(delivery, event)));
             markFailed(claim, delivery, "Delivery blocked by webhook ownership boundary: "
-                            + "event is ineligible for the subscription owner",
+                            + (event.getTenantId() == null ? "source event is missing tenant_id"
+                            : "event is ineligible for the subscription owner"),
                     () -> metrics.recordDeliveryBoundarySkipped(sub.getTenantId(),
                             event.getEventType(), event.getCategory()));
             return TenantPosition.RELEASE;
@@ -257,11 +264,16 @@ public class DeliveryHandler {
         recordAttempt(delivery, sub);
         TransportResult result = transport.deliver(event, sub, secret, delivery);
 
-        if (result.isSuccess()) {
-            handleSuccess(claim, delivery, sub, result);
-            return TenantPosition.RELEASE;
+        try {
+            if (result.isSuccess()) {
+                handleSuccess(claim, delivery, sub, result);
+                return TenantPosition.RELEASE;
+            }
+            return handleFailure(claim, delivery, sub, event, result);
+        } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
+            metrics.recordRetargetedResult(sub.getTenantId(), delivery.getEventType(), result.getStatusCode());
+            throw changed;
         }
-        return handleFailure(claim, delivery, sub, event, result);
     }
 
     private void recordAttempt(Delivery delivery, Subscription sub) {

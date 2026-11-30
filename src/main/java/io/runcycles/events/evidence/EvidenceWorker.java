@@ -72,7 +72,8 @@ public class EvidenceWorker {
         // RFC 8785 binary64 guard evaluates them. The default tree parser would
         // create DoubleNode first and make the later losslessness comparison a
         // tautology over an already-rounded value.
-        this.mapper = mapper.copy().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        this.mapper = mapper.copy().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
         this.metrics = metrics;
         if (timeoutSeconds <= 0) {
             throw new IllegalArgumentException("evidence queue timeout must be positive");

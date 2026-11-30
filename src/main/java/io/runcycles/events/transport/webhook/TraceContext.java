@@ -33,8 +33,7 @@ import java.util.regex.Pattern;
 @Component
 public class TraceContext {
 
-    static final Pattern TRACE_ID_PATTERN = Pattern.compile("^[0-9a-f]{32}$");
-    static final Pattern SPAN_ID_PATTERN = Pattern.compile("^[0-9a-f]{16}$");
+    private static final Pattern TRACE_ID_PATTERN = Pattern.compile("[0-9a-f]{32}");
     static final Pattern TRACE_FLAGS_PATTERN = Pattern.compile("^[0-9a-f]{2}$");
     private static final String DEFAULT_TRACE_FLAGS = "01";
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -48,11 +47,16 @@ public class TraceContext {
     public String resolveOrMintTraceId(Event event) {
         if (event != null) {
             String candidate = event.getTraceId();
-            if (candidate != null && TRACE_ID_PATTERN.matcher(candidate).matches()) {
+            if (isValidTraceId(candidate)) {
                 return candidate;
             }
         }
         return mintHex(16);
+    }
+
+    public static boolean isValidTraceId(String candidate) {
+        return candidate != null && TRACE_ID_PATTERN.matcher(candidate).matches()
+                && !"00000000000000000000000000000000".equals(candidate);
     }
 
     /**
@@ -74,7 +78,10 @@ public class TraceContext {
 
     private String mintHex(int bytes) {
         byte[] buf = new byte[bytes];
-        random.nextBytes(buf);
+        var zero = new byte[bytes];
+        do {
+            random.nextBytes(buf);
+        } while (java.util.Arrays.equals(buf, zero));
         char[] out = new char[bytes * 2];
         for (int i = 0; i < bytes; i++) {
             int v = buf[i] & 0xff;
