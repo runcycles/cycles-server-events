@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Release preparation for 0.1.25.31
+
+The Maven revision, version example and load-test image default are aligned at 0.1.25.31. The release includes PR #195 and PR #196. It ships with `cycles-server-admin` 0.1.25.57, whose `WebhookUrlValidator` applies the same per-component allowlist rules (admin PR #271). Before the release, `mvn -B verify -Pintegration-tests` passed 759 tests at 98.00% line and 96.09% branch coverage.
+
 ## 2026-11-30 — Allowlist compatibility and checkpoint follow-ups
 
 Review of main at `ff61f40` (PR #195) found five important and five minor problems. All are fixed here.
