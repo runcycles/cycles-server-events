@@ -62,15 +62,40 @@ public class DeliveryQueueRepository {
             """;
 
     private static final String ORDER_AVAILABLE_LUA = """
+            local lane_index = 'dispatch:send:lanes'
+            local function overflow_key(fifo)
+              return 'dispatch:send:overflow:' .. fifo
+            end
+            local function fifo_marker(index, fifo)
+              local marker = redis.call('HGET', index, fifo)
+              if marker == '1' or marker == 'overflow-only' then
+                -- Only prerelease subscription queues have these markers. Adopt any
+                -- existing overflow before reading a successor or accepting more work.
+                local old = 'dispatch:overflow:' .. fifo
+                if redis.call('EXISTS', old) == 1 then
+                  if redis.call('EXISTS', overflow_key(fifo)) == 1 then error('Conflicting overflow segments') end
+                  redis.call('RENAME', old, overflow_key(fifo))
+                end
+                marker = marker == '1' and 'present' or 'new-overflow'
+                redis.call('HSET', index, fifo, marker)
+              end
+              return marker
+            end
+            local function detached_resume(index, id)
+              if redis.call('HEXISTS', index, 'resume:' .. id) == 0
+                 or redis.call('HEXISTS', index, 'delivery:' .. id) == 1 then return false end
+              local lane = 'dispatch:send:resume:' .. id
+              return redis.call('EXISTS', lane) == 0 and redis.call('HEXISTS', lane_index, lane) == 0
+            end
             local function order_available(index, fifo)
               if not fifo then return true end
               local kind = redis.call('TYPE', fifo).ok
               if kind == 'list' then return true end
               -- The private key had the wrong type before its first admission.
-              if kind == 'none' and redis.call('HGET', index, fifo) == 'overflow-only'
-                 and redis.call('TYPE', 'dispatch:overflow:' .. fifo).ok == 'list' then
-                redis.call('RENAME', 'dispatch:overflow:' .. fifo, fifo)
-                redis.call('HSET', index, fifo, '1')
+              if kind == 'none' and fifo_marker(index, fifo) == 'new-overflow'
+                 and redis.call('TYPE', overflow_key(fifo)).ok == 'list' then
+                redis.call('RENAME', overflow_key(fifo), fifo)
+                redis.call('HSET', index, fifo, 'present')
                 return true
               end
               return false
@@ -92,7 +117,7 @@ public class DeliveryQueueRepository {
               if redis.call('TYPE', key).ok ~= 'string' then return nil end
               local ok, row = pcall(cjson.decode, redis.call('GET', key))
               if ok and type(row) == 'table' and type(row.subscription_id) == 'string' then
-                return 'subscription:' .. row.subscription_id, row.subscription_id
+                return 'subscription:' .. row.subscription_id
               end
             end
             local function wait_key(sub)
@@ -122,6 +147,23 @@ public class DeliveryQueueRepository {
               redis.call('SET', index .. ':in-use', '1', 'NX')
               return reserved
             end
+            local function append_fifo(index, fifo, id)
+              -- New admissions wait behind the unavailable segment without recreating its key.
+              local overflow = overflow_key(fifo)
+              local kind = redis.call('TYPE', fifo).ok
+              local tail_queue = fifo
+              local marker = fifo_marker(index, fifo)
+              if redis.call('EXISTS', overflow) == 1 or (kind ~= 'list'
+                 and (kind ~= 'none' or marker)) then
+                tail_queue = overflow
+                marker = marker or 'new-overflow'
+              end
+              local size
+              if redis.call('LINDEX', tail_queue, -1) == id then size = redis.call('LLEN', tail_queue)
+              else size = redis.call('RPUSH', tail_queue, id) end
+              redis.call('HSET', index, fifo, marker or 'present')
+              return size == 1 and (tail_queue == fifo or marker == 'new-overflow')
+            end
             -- The producer admits replays chronologically. Record both tenant heads
             -- and followers here, before scheduling can reorder different tenants.
             local function register_order(index, id)
@@ -129,18 +171,8 @@ public class DeliveryQueueRepository {
               local sub = delivery_subscription(id)
               if not sub then return end
               local fifo = 'dispatch:send:order:' .. sub
-              -- New admissions wait behind the unavailable segment without recreating its key.
-              local overflow = 'dispatch:overflow:' .. fifo
-              local kind = redis.call('TYPE', fifo).ok
-              local tail_queue = fifo
-              local marker = redis.call('HGET', index, fifo)
-              if redis.call('EXISTS', overflow) == 1 or (kind ~= 'list'
-                 and (kind ~= 'none' or marker)) then
-                tail_queue = overflow
-                marker = marker or 'overflow-only'
-              end
-              if redis.call('LINDEX', tail_queue, -1) ~= id then redis.call('RPUSH', tail_queue, id) end
-              redis.call('HSET', index, fifo, marker or '1', 'order:' .. id, fifo)
+              append_fifo(index, fifo, id)
+              redis.call('HSET', index, 'order:' .. id, fifo)
               redis.call('SET', index .. ':in-use', '1', 'NX')
             end
             local function in_turn(index, id)
@@ -149,17 +181,26 @@ public class DeliveryQueueRepository {
               if not order_available(index, fifo) then return nil end
               return redis.call('LINDEX', fifo, 0) == id
             end
+            local function fifo_successor(fifo)
+              return redis.call('LINDEX', fifo, 1) or redis.call('LINDEX', overflow_key(fifo), 0)
+            end
+            local function pop_head(index, fifo)
+              redis.call('LPOP', fifo)
+              if redis.call('EXISTS', fifo) == 0 then
+                local overflow = overflow_key(fifo)
+                if redis.call('EXISTS', overflow) == 1 then redis.call('RENAME', overflow, fifo)
+                else redis.call('HDEL', index, fifo) end
+              end
+            end
             local function next_in_order(index, id)
               local fifo = redis.call('HGET', index, 'order:' .. id)
               if not fifo then return end
               if redis.call('LINDEX', fifo, 0) ~= id then error('Cannot resolve subscription FIFO head') end
-              local successor = redis.call('LINDEX', fifo, 1)
-              if successor then return fifo, successor end
-              local overflow = 'dispatch:overflow:' .. fifo
-              return fifo, redis.call('LINDEX', overflow, 0), overflow
+              fifo_marker(index, fifo)
+              return fifo, fifo_successor(fifo)
             end
             local function advance_order(index, ready, members, id)
-              local fifo, next_id, overflow = next_in_order(index, id)
+              local fifo, next_id = next_in_order(index, id)
               if not fifo then return end
               if next_id then
                 local lane = redis.call('HGET', members, next_id)
@@ -167,22 +208,35 @@ public class DeliveryQueueRepository {
                   publish_ready(ready, next_id)
                 end
               end
-              redis.call('LPOP', fifo)
-              if not next_id then redis.call('HDEL', index, fifo)
-              elseif overflow then redis.call('RENAME', overflow, fifo) end
+              pop_head(index, fifo)
               redis.call('HDEL', index, 'order:' .. id, 'resume:' .. id)
               if redis.call('HLEN', index) == 0 then redis.call('DEL', index .. ':in-use') end
+            end
+            local function admitted_subscription(index, id)
+              local fifo = redis.call('HGET', index, 'order:' .. id)
+              local ordered = fifo and string.sub(fifo, #'dispatch:send:order:' + 1)
+              local sub = redis.call('HGET', index, 'delivery:' .. id) or ordered
+              -- An older worker could reserve a changed target before advancing the old
+              -- FIFO. Finish that reservation through readmission before allowing HTTP.
+              return sub, not ordered or ordered == sub
             end
             local function offer(index, ready, id)
               local eligible = in_turn(index, id)
               if eligible == nil then return publish_ready(ready, id) end
               if not eligible then return 0 end
-              local sub = redis.call('HGET', index, 'delivery:' .. id) or delivery_subscription(id)
+              local sub = admitted_subscription(index, id)
               if not reserve(index, sub, id) then return 0 end
               return publish_ready(ready, id)
             end
+            local function verify_lane_members(members)
+              if redis.call('EXISTS', members) == 0 and redis.call('EXISTS', lane_index) == 1 then
+                error('Tenant send membership is unavailable')
+              end
+            end
             local function restore_lane(index, ready, lane, id)
-              if not redis.call('LPOS', lane, id) then redis.call('RPUSH', lane, id) end
+              -- Existing membership is authoritative. Its original list may be under repair.
+              redis.call('HSETNX', lane_index, lane, 'present')
+              if not order_available(lane_index, lane) then return publish_ready(ready, id) end
               if redis.call('LINDEX', lane, 0) == id and redis.call('SISMEMBER', ready .. ':members', id) == 0
                  and not redis.call('LPOS', ready, id) then return offer(index, ready, id) end
               return 0
@@ -224,12 +278,12 @@ public class DeliveryQueueRepository {
               end
               local _, next_order = next_in_order(subscriptions, id)
               if next_order then redis.call('LLEN', ready) end
-              local successor = redis.call('LINDEX', lane, 1)
+              redis.call('HLEN', lane_index)
+              local successor = fifo_successor(lane)
               if sub and redis.call('LLEN', wait_key(sub)) > 0 then redis.call('LLEN', ready) end
               if successor then
                 redis.call('LLEN', ready)
-                local next_sub = redis.call('HGET', subscriptions, 'delivery:' .. successor)
-                                  or delivery_subscription(successor)
+                local next_sub = admitted_subscription(subscriptions, successor)
                 if next_sub then
                   check_reservation(subscriptions, next_sub)
                   redis.call('LLEN', wait_key(next_sub))
@@ -246,7 +300,7 @@ public class DeliveryQueueRepository {
               end
               release(subscriptions, ready, redis.call('HGET', subscriptions, 'delivery:' .. id), id)
               if successor then offer(subscriptions, ready, successor) end
-              redis.call('LPOP', lane)
+              pop_head(lane_index, lane)
               redis.call('HDEL', members, id)
             end
             """;
@@ -255,12 +309,15 @@ public class DeliveryQueueRepository {
             local ready = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1],
                                      'LIMIT', 0, ARGV[2])
             local moved = {}
+            if #ready == 0 then return moved end
+            redis.call('LLEN', KEYS[2])
             for _, id in ipairs(ready) do
               -- An owned retry can still be awaiting ack or recovery. Only one
               -- of the scheduler and recovery should return it to pending.
-              if redis.call('HEXISTS', KEYS[3], id) == 0 and redis.call('HEXISTS', KEYS[4], id) == 0
-                 and redis.call('ZREM', KEYS[1], id) > 0 then
+              if redis.call('HEXISTS', KEYS[3], id) == 0 and redis.call('HEXISTS', KEYS[4], id) == 0 then
+                redis.call('SADD', 'dispatch:send:readmitting', id)
                 redis.call('LPUSH', KEYS[2], id)
+                redis.call('ZREM', KEYS[1], id)
                 table.insert(moved, id)
               end
             end
@@ -280,6 +337,7 @@ public class DeliveryQueueRepository {
               local entry = {reason='invalid_delivery_id', quarantined_at_ms=tonumber(ARGV[2])}
               if ARGV[4] == 'binary' then entry.delivery_id_base64 = ARGV[6]
               else entry.delivery_id = ARGV[1] end
+              redis.call('SREM', 'dispatch:send:readmitting', ARGV[1])
               redis.call('LPUSH', KEYS[4], cjson.encode(entry))
               redis.call('LTRIM', KEYS[4], 0, tonumber(ARGV[5]) - 1)
               redis.call('RPOP', KEYS[1])
@@ -299,7 +357,11 @@ public class DeliveryQueueRepository {
               local queue = redis.call('HGET', members, id)
               if queue and redis.call('LINDEX', queue, 0) == id then
                 local successor = redis.call('LINDEX', queue, 1)
-                if successor then redis.call('LPUSH', pending, successor) end
+                if successor then
+                  redis.call('LLEN', pending)
+                  redis.call('SADD', 'dispatch:send:readmitting', successor)
+                  redis.call('LPUSH', pending, successor)
+                end
                 redis.call('LPOP', queue)
                 redis.call('HDEL', members, id)
               elseif queue then
@@ -314,8 +376,17 @@ public class DeliveryQueueRepository {
             if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
             local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1], KEYS[8])
             redis.call('ZSCORE', KEYS[2], ARGV[1])
-            if ARGV[3] == 'RELEASE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
+            if ARGV[4] ~= 'SEND' then redis.call('SREM', 'dispatch:send:readmitting', ARGV[1]) end
+            if ARGV[3] == 'REROUTE' then
+              redis.call('LLEN', KEYS[5])
+              redis.call('SCARD', 'dispatch:send:readmitting')
+            end
+            if ARGV[3] == 'RELEASE' or ARGV[3] == 'REROUTE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
             finish_send(lane, successor, KEYS[6], KEYS[7], ARGV[1], KEYS[8], ARGV[3] == 'RETAIN')
+            if ARGV[3] == 'REROUTE' then
+              redis.call('SADD', 'dispatch:send:readmitting', ARGV[1])
+              redis.call('LPUSH', KEYS[5], ARGV[1])
+            end
             redis.call('LREM', KEYS[1], 1, ARGV[1])
             redis.call('HDEL', KEYS[3], ARGV[1])
             redis.call('ZREM', KEYS[2], ARGV[1])
@@ -347,6 +418,7 @@ public class DeliveryQueueRepository {
             redis.call('ZSCORE', KEYS[8], ARGV[1])
             if ARGV[7] ~= 'SEND' then
               verify_index(KEYS[11])
+              verify_lane_members(KEYS[9])
               local id = ARGV[1]
               local admitted = redis.call('HGET', KEYS[9], id)
               local owned = redis.call('HEXISTS', KEYS[12], id) == 1 or redis.call('ZSCORE', KEYS[13], id)
@@ -354,7 +426,7 @@ public class DeliveryQueueRepository {
               local binding = redis.call('HGET', KEYS[11], 'delivery:' .. id)
               if eligible and not admitted then
                 advance_order(KEYS[11], KEYS[10], KEYS[9], id)
-              elseif eligible and admitted and redis.call('LINDEX', admitted, 0) == id
+              elseif eligible and admitted and order_available(lane_index, admitted) and redis.call('LINDEX', admitted, 0) == id
                      and (not binding or redis.call('HGET', KEYS[11], binding) == id)
                      and redis.call('SISMEMBER', KEYS[10] .. ':members', id) == 0
                      and not redis.call('LPOS', KEYS[10], id) then
@@ -365,16 +437,19 @@ public class DeliveryQueueRepository {
                 if not owned and not redis.call('ZSCORE', KEYS[8], id) then
                   if not admitted then
                     admitted = 'dispatch:send:resume:' .. id
+                    append_fifo(lane_index, admitted, id)
                     redis.call('HSET', KEYS[9], id, admitted)
                   end
                   restore_lane(KEYS[11], KEYS[10], admitted, id)
                 end
+                redis.call('SREM', 'dispatch:send:readmitting', id)
                 redis.call('LREM', KEYS[2], 1, id)
                 redis.call('HDEL', KEYS[4], id)
                 redis.call('ZREM', KEYS[3], id)
                 return 0
               end
             end
+            if ARGV[7] ~= 'SEND' then redis.call('SREM', 'dispatch:send:readmitting', ARGV[1]) end
             advance_head(KEYS[6], KEYS[7], ARGV[1])
             redis.call('LPUSH', KEYS[1], dead_letter)
             redis.call('LTRIM', KEYS[1], 0, tonumber(ARGV[4]) - 1)
@@ -527,12 +602,16 @@ public class DeliveryQueueRepository {
     }
 
     public boolean ack(ClaimedDelivery claim, TenantPosition position) {
+        return finishClaim(claim, position.name());
+    }
+
+    private boolean finishClaim(ClaimedDelivery claim, String disposition) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
         try (Jedis jedis = jedisPool.getResource()) {
             Object result = jedis.eval(ACK_PROCESSING_LUA,
                     List.of(claim.processingKey(), claim.timeKey(), claim.ownerKey(),
                             TENANT_MEMBERS_KEY, PENDING_KEY, SEND_MEMBERS, READY_KEY, SEND_SUBSCRIPTIONS),
-                    List.of(claim.deliveryId(), claim.claimToken(), position.name(), claim.stage().name()));
+                    List.of(claim.deliveryId(), claim.claimToken(), disposition, claim.stage().name()));
             return Long.valueOf(1L).equals(result);
         }
     }
@@ -673,6 +752,7 @@ public class DeliveryQueueRepository {
                     -- Validate the remaining ingress metadata before publishing work.
                     redis.call('ZSCORE', KEYS[2], id)
                     verify_index(KEYS[8])
+                    verify_lane_members(KEYS[4])
                     local wake = 0
                     -- Only stale recovery can reissue an outstanding send, even if
                     -- the in-flight list or one of its indexes is under repair.
@@ -691,13 +771,16 @@ public class DeliveryQueueRepository {
                         else
                           lane = KEYS[5]
                         end
-                        if redis.call('LLEN', lane) == 0 then wake = 1 end
                         if redis.call('HEXISTS', KEYS[10], id) == 0 then register_order(KEYS[8], id) end
+                        local head = append_fifo(lane_index, lane, id)
                         redis.call('HSET', KEYS[4], id, lane)
-                        redis.call('RPUSH', lane, id)
-                        if wake == 1 then wake = offer(KEYS[8], KEYS[6], id) end
+                        if head then
+                          if order_available(lane_index, lane) then wake = offer(KEYS[8], KEYS[6], id)
+                          else wake = publish_ready(KEYS[6], id) end
+                        end
                       end
                     end
+                    redis.call('SREM', 'dispatch:send:readmitting', id)
                     redis.call('RPOP', KEYS[1])
                     redis.call('ZREM', KEYS[2], id)
                     redis.call('HDEL', KEYS[3], id)
@@ -727,29 +810,29 @@ public class DeliveryQueueRepository {
                           if redis.call('HEXISTS', KEYS[4], id) == 0 and not redis.call('ZSCORE', KEYS[3], id)
                              and not redis.call('ZSCORE', KEYS[7], id) then
                             local lane = redis.call('HGET', KEYS[6], id)
-                            if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id then
-                              local eligible = in_turn(KEYS[5], id)
+                            if lane and order_available(lane_index, lane) then
+                              local eligible = redis.call('LINDEX', lane, 0) == id and in_turn(KEYS[5], id)
+                              -- A known follower will be offered by its predecessor.
                               if eligible == nil then
                                 redis.call('ZADD', KEYS[3], ARGV[2], id)
                               elseif eligible then
-                                local sub, subscription_id = delivery_subscription(id)
-                                local previous = redis.call('HGET', KEYS[5], 'delivery:' .. id)
-                                if previous and previous ~= sub then release(KEYS[5], KEYS[1], previous, id) end
-                                local fifo = redis.call('HGET', KEYS[5], 'order:' .. id)
-                                if fifo and (not sub or fifo ~= 'dispatch:send:order:' .. sub) then
-                                  advance_order(KEYS[5], KEYS[1], KEYS[6], id)
-                                end
+                                -- Claim the admitted target. The handler compares it with the current
+                                -- delivery and sends changes through ingress to join both destination FIFOs.
+                                local sub, consistent = admitted_subscription(KEYS[5], id)
+                                if not sub and legacy > 0 then sub = delivery_subscription(id) end
                                 if reserve(KEYS[5], sub, id) then
                                   redis.call('ZADD', KEYS[3], ARGV[2], id)
                                   redis.call('HSET', KEYS[4], id, ARGV[1])
                                   redis.call('SREM', ready_members, id)
                                   local claimed = redis.call('LMOVE', KEYS[1], KEYS[2], 'RIGHT', 'LEFT')
                                   if legacy > 0 then redis.call('DECR', KEYS[1] .. ':legacy-remaining') end
-                                  return {claimed, subscription_id or false}
+                                  return {claimed, consistent and sub and string.sub(sub, #'subscription:' + 1) or false}
                                 end
                               end
-                            elseif legacy > 0 or redis.call('SISMEMBER', ready_members, id) == 1
-                               or redis.call('HGET', KEYS[5], 'delivery:' .. id) then
+                            elseif (lane or not detached_resume(KEYS[5], id)) and
+                               redis.call('SISMEMBER', 'dispatch:send:readmitting', id) == 0 and
+                               (legacy > 0 or redis.call('SISMEMBER', ready_members, id) == 1
+                                or redis.call('HGET', KEYS[5], 'delivery:' .. id)) then
                               -- Indexed or previously reserved work survives tenant index repair.
                               redis.call('ZADD', KEYS[3], 'NX', ARGV[2], id)
                             end
@@ -770,22 +853,9 @@ public class DeliveryQueueRepository {
         }
     }
 
-    /** Return a changed target to reservation selection while preserving its tenant position. */
+    /** A repaired target joins both destination queues as a new admission. */
     public void requeueChangedTarget(ClaimedDelivery claim) {
-        try (Jedis jedis = jedisPool.getResource()) {
-            jedis.eval(READY_QUEUE_LUA + """
-                    local id = ARGV[1]
-                    if redis.call('HGET', KEYS[1], id) ~= ARGV[2] then return 0 end
-                    if not redis.call('LPOS', KEYS[2], id) then return 0 end
-                    redis.call('ZSCORE', KEYS[3], id)
-                    publish_ready(KEYS[4], id)
-                    redis.call('LREM', KEYS[2], 1, id)
-                    redis.call('ZREM', KEYS[3], id)
-                    redis.call('HDEL', KEYS[1], id)
-                    return 1
-                    """, List.of(SEND_OWNERS, SENDING_KEY, SEND_TIMES, READY_KEY),
-                    List.of(claim.deliveryId(), claim.claimToken()));
-        }
+        finishClaim(claim, "REROUTE");
     }
 
     /** Reissue a stale send at the head of its own tenant queue. */
@@ -800,7 +870,7 @@ public class DeliveryQueueRepository {
                     for _, id in ipairs(ids) do
                       local lane = redis.call('HGET', KEYS[6], id)
                       local fifo = redis.call('HGET', KEYS[7], 'order:' .. id)
-                      if lane and redis.call('TYPE', lane).ok == 'list' and redis.call('LINDEX', lane, 0) == id
+                      if lane and order_available(lane_index, lane) and redis.call('LINDEX', lane, 0) == id
                          and order_available(KEYS[7], fifo) then
                         redis.call('ZSCORE', KEYS[5], id)
                         moved = moved + publish_ready(KEYS[4], id)
@@ -809,13 +879,29 @@ public class DeliveryQueueRepository {
                         redis.call('LREM', KEYS[1], 1, id)
                         redis.call('HDEL', KEYS[3], id)
                         redis.call('ZREM', KEYS[2], id)
+                      elseif not lane and not redis.call('HGET', KEYS[3], id) and detached_resume(KEYS[7], id)
+                         and not redis.call('LPOS', KEYS[1], id) then
+                        -- Earlier builds could consume a due admission after a replayed hint
+                        -- created just a timestamp. Restore the missing ingress handoff once.
+                        if not redis.call('ZSCORE', KEYS[5], id) and not redis.call('LPOS', KEYS[8], id)
+                           and not redis.call('LPOS', KEYS[9], id) then
+                          redis.call('SADD', 'dispatch:send:readmitting', id)
+                          redis.call('LPUSH', KEYS[8], id)
+                          moved = moved + 1
+                        end
+                        redis.call('ZREM', KEYS[2], id)
+                      elseif lane and redis.call('TYPE', lane).ok == 'list'
+                         and not redis.call('HGET', KEYS[3], id) and redis.call('LINDEX', lane, 0) ~= id
+                         and (redis.call('LPOS', lane, id) or redis.call('LPOS', overflow_key(lane), id)) then
+                        redis.call('ZREM', KEYS[2], id)
                       elseif #ids == tonumber(ARGV[2]) then
                         -- Revisit unresolved claims after older due claims get a turn.
                         redis.call('ZADD', KEYS[2], tonumber(ARGV[1]) + 1, id)
                       end
                     end
                     return moved
-                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS, SEND_SUBSCRIPTIONS),
+                    """, List.of(SENDING_KEY, SEND_TIMES, SEND_OWNERS, READY_KEY, RETRY_KEY, SEND_MEMBERS, SEND_SUBSCRIPTIONS,
+                            PENDING_KEY, PROCESSING_KEY),
                     List.of(Long.toString(cutoff), Integer.toString(RECOVERY_SCAN_LIMIT)));
         }
     }

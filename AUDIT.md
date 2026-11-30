@@ -1,5 +1,15 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — Retry promotion, FIFO repair and target changes
+
+The retry scheduler records the handoff to ingress before removing the deadline. A replayed ready entry during that handoff cannot strand the retry. Recovery also recognizes a retained first attempt whose previous worker left an unowned send timestamp and restores the missing admission once.
+
+Tenant and subscription queues stage arrivals in the documented Redis send namespace during repair. Duplicate admission preserves the existing tenant position. On repair, the original list drains before its overflow segment. A changed target goes through ingress again, behind previously admitted work for both its tenant and its new subscription.
+
+Redis regression tests exercise a worker restricted to the documented key patterns, missing and mistyped tenant queues, old overflow segments, ready replay during retry promotion, and target changes before and after claiming.
+
+Standalone verification passed all 580 tests. The Docker-backed profile passed all 652 tests with 97.80% line coverage and 96.13% branch coverage. A randomized Redis run completed 720 deliveries across 12 tenants and nine subscriptions, including 103 target changes and 144 deferrals, with tenant and subscription order checked at every dispatch. At 20 deliveries/s on two workers, all 320 measured webhooks succeeded on the first attempt and arrived once in tenant order. Healthy-tenant p95 was 11.8 ms with fast receivers and 13.2 ms with one receiver delaying responses by 500 ms.
+
 ## 2026-11-29 — Dispatch during queue repair
 
 A corrupt delivery whose handoff stopped before publication can be quarantined by the admission worker. Published deliveries and followers keep their place and are quarantined by their send worker. A missing or mistyped subscription FIFO parks only the affected work. New arrivals for that subscription append to a second Redis list. Once the restored list drains, Redis renames the second list into place, preserving admission order without scanning either list.

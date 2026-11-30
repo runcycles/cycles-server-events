@@ -188,7 +188,7 @@ class RedisAtomicityIntegrationTest {
                     assertThat(queue.claimReady()).isNull();
                     assertThat(queue.ack(next)).isTrue();
                 }
-                assertThat(jedis.exists(fifo, "dispatch:overflow:" + fifo, DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
+                assertThat(jedis.exists(fifo, "dispatch:send:overflow:" + fifo, DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
             }
         }
     }
@@ -210,6 +210,152 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void documentedKeyAclSupportsAdmissionAndOverflowPromotion() {
+        try (var admin = pool.getResource()) {
+            admin.aclSetUser("dispatch-test", "on", ">fixture", "+@all", "~delivery:*", "~dispatch:pending",
+                    "~dispatch:failed", "~dispatch:processing*", "~dispatch:retry", "~dispatch:ordering:*",
+                    "~dispatch:send:*", "~dispatch:sending*", "~dispatch:recovery:staged");
+            var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user("dispatch-test").password("fixture").build();
+            try (var limited = new JedisPool(new redis.clients.jedis.HostAndPort(REDIS.getHost(), REDIS.getMappedPort(6379)), config)) {
+                var queue = new DeliveryQueueRepository(limited);
+                String fifo = "dispatch:send:order:subscription:shared";
+                admit(queue, admin, "a", "shared", "one");
+                admin.rename(fifo, "backup");
+                admit(queue, admin, "b", "shared", "two");
+                admin.rename("backup", fifo);
+                for (String id : List.of("a", "b")) {
+                    var send = queue.claimReady();
+                    assertThat(send.deliveryId()).isEqualTo(id);
+                    assertThat(queue.ack(send)).isTrue();
+                }
+                assertThat(admin.keys("dispatch:send:overflow:*")).isEmpty();
+            } finally {
+                admin.aclDelUser("dispatch-test");
+            }
+        }
+    }
+
+    @Test
+    void tenantRepairPreservesOriginalOrderThroughDuplicateAndFreshAdmissions() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            for (boolean wrongType : List.of(false, true)) {
+                String lane = "dispatch:send:tenant:t";
+                admit(queue, db, "head", "first", "t");
+                admit(queue, db, "follower", "second", "t");
+                db.rename(lane, "backup");
+                if (wrongType) db.set(lane, "repairing");
+                db.lpush("dispatch:pending", "follower");
+                queue.enqueueForSend(queue.claimPending(1), "t");
+                admit(queue, db, "new", "third", "t");
+                admit(queue, db, "healthy", "other", "u");
+                var healthy = queue.claimReady();
+                assertThat(healthy.deliveryId()).isEqualTo("healthy");
+                assertThat(queue.ack(healthy)).isTrue();
+                assertThat(queue.claimReady()).isNull();
+                assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+                db.rename("backup", lane);
+                assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isOne();
+                for (String id : List.of("head", "follower", "new")) {
+                    var send = queue.claimReady();
+                    assertThat(send.deliveryId()).isEqualTo(id);
+                    assertThat(queue.ack(send)).isTrue();
+                }
+                assertThat(queue.claimReady()).isNull();
+                assertThat(db.exists(lane, "dispatch:sending:claimed_at", "dispatch:send:lanes",
+                        "dispatch:send:overflow:" + lane)).isZero();
+            }
+        }
+    }
+
+    @Test
+    void oldSubscriptionOverflowIsAdoptedBeforeTheNextAdmissionOrCompletion() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            for (boolean append : List.of(false, true)) {
+                String fifo = "dispatch:send:order:subscription:shared";
+                admit(queue, db, "a", "shared", "1");
+                db.rename(fifo, "backup");
+                admit(queue, db, "b", "shared", "2");
+                db.rename("dispatch:send:overflow:" + fifo, "dispatch:overflow:" + fifo);
+                db.hset(DeliveryQueueRepository.SEND_SUBSCRIPTIONS, fifo, "1");
+                db.rename("backup", fifo);
+                if (append) admit(queue, db, "c", "shared", "3");
+                for (String id : append ? List.of("a", "b", "c") : List.of("a", "b")) {
+                    var send = queue.claimReady();
+                    assertThat(send.deliveryId()).isEqualTo(id);
+                    assertThat(queue.ack(send)).isTrue();
+                }
+                assertThat(db.exists("dispatch:overflow:" + fifo, "dispatch:send:overflow:" + fifo)).isZero();
+            }
+        }
+    }
+
+    @Test
+    void retargetedHeadJoinsBehindDeferredDestinationAndItsOwnTenantFollower() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+            admit(queue, db, "deferred", "new", "one");
+            var first = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(first, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(first)).isTrue();
+            admit(queue, db, "earlier", "other", "two");
+            var earlier = queue.claimReady();
+            admit(queue, db, "moving", "old", "two");
+            admit(queue, db, "follower", "new", "two");
+            db.set("delivery:moving", "{\"subscription_id\":\"new\"}");
+            assertThat(queue.ack(earlier)).isTrue();
+            var moving = queue.claimReady();
+            assertThat(moving.subscriptionId()).isEqualTo("old");
+            queue.requeueChangedTarget(moving);
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "two")).isFalse();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("deferred");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            for (String id : List.of("deferred", "follower", "moving")) {
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo(id);
+                assertThat(send.subscriptionId()).isEqualTo("new");
+                assertThat(queue.ack(send)).isTrue();
+            }
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void olderReservationForAChangedTargetMustReenterTheDestinationFifo() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            admit(queue, db, "first", "new", "one");
+            var first = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(first, "one", Delivery.builder().status(DeliveryStatus.PENDING).build())).isFalse();
+            assertThat(queue.deferOwned(first)).isTrue();
+            admit(queue, db, "moving", "old", "two");
+            // Previous workers could offer a follower using its repaired row, while
+            // its durable order still referred to the original subscription.
+            db.set("delivery:moving", "{\"subscription_id\":\"new\"}");
+            String index = DeliveryQueueRepository.SEND_SUBSCRIPTIONS;
+            db.hdel(index, "subscription:old");
+            db.hset(index, "subscription:new", "moving");
+            db.hset(index, "delivery:moving", "subscription:new");
+            var moving = queue.claimReady();
+            assertThat(moving.subscriptionId()).isNull();
+            queue.requeueChangedTarget(moving);
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "two")).isFalse();
+            assertThat(queue.claimReady()).isNull();
+            queue.popRetryReady(Long.MAX_VALUE, 1);
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            for (String id : List.of("first", "moving")) {
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo(id);
+                assertThat(send.subscriptionId()).isEqualTo("new");
+                assertThat(queue.ack(send)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void changedTargetMustAcquireItsNewReservationAndOnlyCurrentOwnerCanRequeue() {
         var queue = new DeliveryQueueRepository(pool);
         try (var jedis = pool.getResource()) {
@@ -221,6 +367,7 @@ class RedisAtomicityIntegrationTest {
             assertThat(busy.subscriptionId()).isEqualTo("new");
             jedis.set("delivery:moving", "{\"subscription_id\":\"new\"}");
             queue.requeueChangedTarget(moving);
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "1")).isFalse();
             assertThat(queue.claimReady()).isNull();
             assertThat(queue.ack(busy)).isTrue();
             var replacement = queue.claimReady();
@@ -257,9 +404,56 @@ class RedisAtomicityIntegrationTest {
                 assertThat(jedis.zscore("dispatch:retry", "waiting")).isEqualTo((double) due);
             }
             assertThat(queue.popRetryReady(due, 10)).containsExactly("waiting");
-            assertThat(queue.enqueueForSend(queue.claimPending(1), "one")).isTrue();
+            var admission = queue.claimPending(1);
+            jedis.lpush(DeliveryQueueRepository.READY_KEY, "waiting");
+            jedis.sadd(DeliveryQueueRepository.READY_KEY + ":members", "waiting");
+            assertThat(queue.claimReady()).isNull();
+            assertThat(jedis.zscore("dispatch:sending:claimed_at", "waiting")).isNull();
+            assertThat(queue.enqueueForSend(admission, "one")).isTrue();
+            assertThat(jedis.exists("dispatch:send:readmitting")).isFalse();
             assertThat(queue.ack(queue.claimReady())).isTrue();
             assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void promotedDispatchedRetryIgnoresAReadyReplayWithoutARetainedFifo() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            admit(queue, db, "retry", "sub", "tenant");
+            var first = queue.claimReady();
+            assertThat(queue.scheduleRetryOwned(first, 1)).isTrue();
+            assertThat(queue.ack(first)).isTrue();
+            assertThat(queue.popRetryReady(1, 1)).containsExactly("retry");
+            db.lpush(DeliveryQueueRepository.READY_KEY, "retry");
+            db.sadd(DeliveryQueueRepository.READY_KEY + ":members", "retry");
+            assertThat(queue.claimReady()).isNull();
+            assertThat(db.zscore("dispatch:sending:claimed_at", "retry")).isNull();
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "tenant")).isTrue();
+            assertThat(queue.ack(queue.claimReady())).isTrue();
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void recoveryRestoresAnAlreadyStrandedPreUpgradeRetryExactlyOnce() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            admit(queue, db, "old", "sub", "tenant");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "tenant", Delivery.builder().status(DeliveryStatus.PENDING).build())).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            // The earlier worker consumed the due ingress, leaving only its retained order
+            // and an unowned timestamp from a replayed ready entry.
+            db.zrem("dispatch:retry", "old");
+            db.zadd("dispatch:sending:claimed_at", 1, "old");
+            assertThat(queue.recoverStaleSends(2)).isOne();
+            assertThat(queue.recoverStaleSends(2)).isZero();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("old");
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "tenant")).isTrue();
+            assertThat(queue.ack(queue.claimReady())).isTrue();
+            assertThat(db.exists("dispatch:send:readmitting", "dispatch:sending:claimed_at",
+                    DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
         }
     }
 
@@ -729,8 +923,13 @@ class RedisAtomicityIntegrationTest {
             assertThat(queue.ack(head)).isTrue();
             // If a ready row was repaired, transfer its original reservation to the next waiter.
             jedis.set("delivery:legacy-1", "{\"subscription_id\":\"repaired\"}");
-            assertThat(queue.claimReady().deliveryId()).isEqualTo("legacy-1");
+            var repaired = queue.claimReady();
+            assertThat(repaired.deliveryId()).isEqualTo("legacy-1");
+            assertThat(repaired.subscriptionId()).isEqualTo("shared");
+            queue.requeueChangedTarget(repaired);
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "legacy-1")).isTrue();
             assertThat(queue.claimReady().deliveryId()).isEqualTo("legacy-2");
+            assertThat(queue.claimReady().subscriptionId()).isEqualTo("repaired");
             assertThat(queue.claimReady()).isNull();
         }
     }
