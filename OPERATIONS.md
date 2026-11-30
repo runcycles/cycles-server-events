@@ -444,7 +444,11 @@ For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starti
 
 Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
-If an in-flight send stays stale, inspect its entry in `dispatch:send:members` and the head of the referenced tenant list. Recovery retains the claim when it cannot identify that head. Restore the original membership and tenant list before retrying recovery. Heads waiting for another tenant to finish using the same subscription are visible in `dispatch:send:wait:subscription:{subId}`. Their reservation is recorded in `dispatch:sending:subscriptions`. If `dispatch:sending:subscriptions:in-use` exists while that hash is missing, workers hold their claims until the hash is restored. When repairing the ready queue, restore `dispatch:send:ready` and its membership set `dispatch:send:ready:members` together from the same point in time.
+If an in-flight send stays stale, inspect its entry in `dispatch:send:members` and the head of the referenced tenant list. Recovery retains the claim when it cannot identify that head. Restore the original membership and tenant list before retrying recovery.
+
+Inspect `dispatch:send:order:subscription:{subId}` for the subscription’s admission order across tenants. The first entry retains its position through a pre-send deferral. Active reservations are recorded in `dispatch:sending:subscriptions`. If `dispatch:sending:subscriptions:in-use` exists while that hash is missing, workers hold their claims until the hash is restored.
+
+When repairing the ready queue, restore `dispatch:send:ready`, its membership set `dispatch:send:ready:members`, and its migration counter `dispatch:send:ready:legacy-remaining` together from the same point in time.
 
 ### Rolling back tenant-ordered dispatch
 

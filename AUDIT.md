@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-29 — Cross-tenant replay order and retry accounting
+
+Admission records each delivery in subscription order before tenant scheduling. A deferred first attempt retains its position and resumes without waiting behind its own successors. A Redis-backed HTTP test replays five events for three tenants to one system subscription, defers the first send until its signing secret is available, and verifies receiver order. An additional local Redis run completed 700 deliveries across 20 tenants and 13 subscriptions in order for each tenant and subscription.
+
+Retry and deferral verify in-flight list membership before clearing ownership. During upgrade, workers count inherited ready entries once and keep unresolved entries recoverable until tenant membership is restored. A dispatched retry updates the subscription’s last dispatch timestamp atomically with the retry record and schedule. The transaction preserves later timestamps, concurrent subscription edits and the existing TTL.
+
+Standalone verification passed 578 tests. The Docker-backed profile passed all 637 tests with 97.79% line coverage and 96.19% branch coverage. Recovering 1,000 stale sends with 50,000 ready entries took 39.3 and 36.9 ms in two local Redis runs.
+
 ## 2026-11-29 — Ready replay and stale-send recovery
 
 Duplicate admission and ready-list replay preserve an outstanding send owner during Redis repair. Before issuing a new claim, senders check that the delivery still heads its tenant queue. A replay after completion cannot reserve the subscription again. An independent marker distinguishes a temporarily missing reservation hash from an idle dispatcher, including when the last active delivery row has expired.

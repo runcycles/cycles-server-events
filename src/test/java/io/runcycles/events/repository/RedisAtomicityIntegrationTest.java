@@ -323,6 +323,131 @@ class RedisAtomicityIntegrationTest {
     }
 
     @Test
+    void systemReplayPreservesAdmissionOrderAcrossTenantsAndDeferredFirstAttempts() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            var events = List.of("A1", "A2", "B3", "B4", "A5", "C6");
+            for (String id : events) {
+                jedis.set("delivery:" + id, "{\"subscription_id\":\"system\"}");
+                jedis.lpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), id.substring(0, 1));
+            }
+            var first = queue.claimReady();
+            assertThat(first.deliveryId()).isEqualTo("A1");
+            assertThat(queue.waitForTenantPredecessor(first, "A", Delivery.builder().status(DeliveryStatus.PENDING).build())).isFalse();
+            assertThat(queue.deferOwned(first)).isTrue();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("A1");
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "A")).isTrue();
+            for (String id : events) {
+                var next = queue.claimReady();
+                assertThat(next.deliveryId()).isEqualTo(id);
+                assertThat(queue.claimReady()).isNull();
+                assertThat(queue.ack(next)).isTrue();
+            }
+            assertThat(jedis.exists("dispatch:send:order:subscription:system", "dispatch:send:resume:A1",
+                    DeliveryQueueRepository.SEND_SUBSCRIPTIONS)).isZero();
+        }
+    }
+
+    @Test
+    void legacyReadyHeadSurvivesMissingMembershipWithoutBlockingNewerWork() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var jedis = pool.getResource()) {
+            String members = DeliveryQueueRepository.SEND_MEMBERS;
+            String lane = "dispatch:send:tenant:old";
+            jedis.hset(members, "old", lane);
+            jedis.rpush(lane, "old");
+            jedis.lpush(DeliveryQueueRepository.READY_KEY, "old");
+            jedis.rename(members, "repairing");
+            jedis.lpush("dispatch:pending", "new");
+            queue.enqueueForSend(queue.claimPending(1), "other");
+            var healthy = queue.claimReady();
+            assertThat(healthy.deliveryId()).isEqualTo("new");
+            assertThat(queue.ack(healthy)).isTrue();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+            jedis.rename("repairing", members);
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isOne();
+            var restored = queue.claimReady();
+            assertThat(restored.deliveryId()).isEqualTo("old");
+            assertThat(queue.ack(restored)).isTrue();
+            assertThat(queue.recoverStaleSends(Long.MAX_VALUE)).isZero();
+        }
+    }
+
+    @Test
+    void retryAndDeferralRetainOwnershipUntilTheInFlightListIsRestored() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var deliveries = new DeliveryRepository(pool, mapper);
+        try (var jedis = pool.getResource()) {
+            for (boolean defer : List.of(false, true)) {
+                String id = defer ? "deferred" : "retry";
+                var row = Delivery.builder().deliveryId(id).eventId("evt").subscriptionId(id)
+                        .attemptedAt(Instant.now()).status(DeliveryStatus.PENDING).build();
+                jedis.set("delivery:" + id, mapper.writeValueAsString(row));
+                jedis.lpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), id);
+                var claim = queue.claimReady();
+                assertThat(queue.waitForTenantPredecessor(claim, id, row)).isFalse();
+                jedis.rename("dispatch:sending", "repairing");
+                row.setStatus(DeliveryStatus.RETRYING);
+                if (defer) assertThat(queue.deferOwned(claim)).isFalse();
+                else assertThatThrownBy(() -> deliveries.updateOwnedAndScheduleRetry(row, claim, 100, true))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(jedis.hget(claim.ownerKey(), id)).isEqualTo(claim.claimToken());
+                assertThat(jedis.zscore(claim.timeKey(), id)).isNotNull();
+                assertThat(jedis.zscore("dispatch:retry", id)).isNull();
+                assertThat(deliveries.findById(id).getStatus()).isEqualTo(DeliveryStatus.PENDING);
+                jedis.rename("repairing", "dispatch:sending");
+                if (defer) assertThat(queue.deferOwned(claim)).isTrue();
+                else assertThat(deliveries.updateOwnedAndScheduleRetry(row, claim, 100, true)).isTrue();
+                assertThat(jedis.exists("dispatch:sending")).isFalse();
+                assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly(id);
+                queue.enqueueForSend(queue.claimPending(1), id);
+                assertThat(queue.ack(queue.claimReady())).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void retryAdvancesOnlyTheLastDispatchTimestampAndPreservesSubscriptionData() throws Exception {
+        var queue = new DeliveryQueueRepository(pool);
+        var deliveries = new DeliveryRepository(pool, mapper);
+        try (var jedis = pool.getResource()) {
+            String key = "webhook:shared";
+            jedis.setex(key, 300, "{\"last_triggered_at\":\"invalid\",\"consecutive_failures\":3,\"labels\":[],\"n\":9007199254740993}");
+            for (int i = 0; i < 3; i++) {
+                String id = "attempt-" + i;
+                var row = Delivery.builder().deliveryId(id).eventId("evt").subscriptionId("shared")
+                        .attemptedAt(Instant.now()).status(DeliveryStatus.PENDING).build();
+                jedis.set("delivery:" + id, mapper.writeValueAsString(row));
+                jedis.lpush("dispatch:pending", id);
+                queue.enqueueForSend(queue.claimPending(1), id);
+                var claim = queue.claimReady();
+                row.setStatus(DeliveryStatus.RETRYING);
+                Instant before = Instant.now();
+                assertThat(deliveries.updateOwnedAndScheduleRetry(row, claim, 100, i != 0)).isTrue();
+                var saved = mapper.readTree(jedis.get(key));
+                if (i == 0) {
+                    assertThat(saved.path("last_triggered_at").asText()).isEqualTo("invalid");
+                    queue.popRetryReady(Long.MAX_VALUE, 1);
+                    queue.enqueueForSend(queue.claimPending(1), id);
+                    assertThat(queue.ack(queue.claimReady())).isTrue();
+                } else if (i == 1) {
+                    assertThat(Instant.parse(saved.path("last_triggered_at").asText())).isBetween(before, Instant.now());
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) saved).put("last_triggered_at", "2099-01-01T00:00:00Z");
+                    jedis.set(key, saved.toString(), redis.clients.jedis.params.SetParams.setParams().keepttl());
+                } else assertThat(saved.path("last_triggered_at").asText()).isEqualTo("2099-01-01T00:00:00Z");
+                assertThat(saved.path("consecutive_failures").asInt()).isEqualTo(3);
+                assertThat(saved.path("n").asLong()).isEqualTo(9007199254740993L);
+                assertThat(saved.path("labels").isArray()).isTrue();
+                assertThat(jedis.ttl(key)).isPositive();
+            }
+        }
+    }
+
+    @Test
     void serializedOutcomesDetermineHealthAcrossReplicaClockSkew() throws Exception {
         var subscriptions = new SubscriptionRepository(pool, mapper, new CryptoService("", true));
         var queue = new DeliveryQueueRepository(pool);
@@ -469,8 +594,8 @@ class RedisAtomicityIntegrationTest {
             }
             var busy = queue.claimReady();
             assertThat(busy.deliveryId()).isEqualTo("busy-0");
-            String waiting = "dispatch:send:wait:subscription:shared";
-            assertThat(jedis.llen(waiting)).isEqualTo(1024);
+            String waiting = "dispatch:send:order:subscription:shared";
+            assertThat(jedis.llen(waiting)).isEqualTo(1025);
             assertThat(jedis.llen("dispatch:send:ready")).isZero();
             jedis.set("delivery:healthy", "{\"subscription_id\":\"independent\"}");
             jedis.lpush("dispatch:pending", "healthy");
@@ -482,7 +607,7 @@ class RedisAtomicityIntegrationTest {
             // A duplicate ingress admission for a parked head must keep its existing position.
             jedis.lpush("dispatch:pending", "busy-1");
             assertThat(queue.enqueueForSend(queue.claimPending(1), "busy-1")).isFalse();
-            assertThat(jedis.llen(waiting)).isEqualTo(1024);
+            assertThat(jedis.llen(waiting)).isEqualTo(1025);
             for (int i = 1; i <= 1024; i++) {
                 assertThat(queue.ack(busy)).isTrue();
                 busy = queue.claimReady();

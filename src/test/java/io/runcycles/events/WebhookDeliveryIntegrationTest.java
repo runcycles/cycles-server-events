@@ -452,6 +452,36 @@ class WebhookDeliveryIntegrationTest {
         }
     }
 
+    @Test
+    @Order(11)
+    void replayToSystemSubscriptionReachesHttpReceiverInChronologicalOrder() throws Exception {
+        String sub = "system-replay";
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.set("webhook:" + sub, objectMapper.writeValueAsString(Map.of(
+                    "subscription_id", sub, "tenant_id", "__system__", "status", "ACTIVE",
+                    "url", "http://localhost:" + webhookPort + "/webhook", "event_types", List.of("tenant.created"))));
+            var ids = new java.util.ArrayList<String>();
+            for (String tenant : List.of("replay-A", "replay-A", "replay-B", "replay-A", "replay-C")) {
+                String id = storeTenantDelivery(jedis, tenant, false);
+                var delivery = (com.fasterxml.jackson.databind.node.ObjectNode) objectMapper.readTree(jedis.get("delivery:" + id));
+                jedis.set("delivery:" + id, delivery.put("subscription_id", sub).toString());
+                ids.add(id);
+            }
+            jedis.lpush("dispatch:pending", ids.toArray(String[]::new));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).untilAsserted(() -> {
+                assertThat(jedis.zscore("dispatch:retry", ids.getFirst())).isNotNull();
+                assertThat(jedis.lrange("dispatch:send:order:subscription:" + sub, 0, -1)).containsExactlyElementsOf(ids);
+            });
+            jedis.set("webhook:secret:" + sub, SIGNING_SECRET);
+            jedis.zadd("dispatch:retry", System.currentTimeMillis(), ids.getFirst());
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).untilAsserted(() -> {
+                assertThat(receivedWebhooks).extracting(request -> request.get("event_id"))
+                        .containsExactlyElementsOf(ids.stream().map(id -> "evt_" + id).toList());
+                assertThat(jedis.exists("dispatch:send:order:subscription:" + sub)).isFalse();
+            });
+        }
+    }
+
     private String enqueueTenantDelivery(Jedis jedis, String tenant, boolean secretAvailable) throws Exception {
         String delivery = storeTenantDelivery(jedis, tenant, secretAvailable);
         jedis.lpush("dispatch:pending", delivery);

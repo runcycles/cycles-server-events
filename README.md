@@ -279,12 +279,15 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatch:processing:claim_owner` | HASH | Events claim Lua | Events ack/recovery Lua | Per-delivery claim generation; a stale worker cannot ack a successor's claim |
 | `dispatch:recovery:staged` | ZSET | Events recovery | Events recovery and ordering lock | Stale IDs awaiting ordered restoration by recorded claim time |
 | `dispatch:send:tenant:{tenantId}` / `dispatch:send:members` | LIST / HASH | Events admission | Events senders | Ordered send backlog and delivery-to-queue membership |
+| `dispatch:send:order:subscription:{subId}` | LIST | Events admission | Events senders | Delivery IDs in producer order, including tenant followers and deferred first attempts |
+| `dispatch:send:resume:{deliveryId}` | LIST | Events admission | Events senders | Send lane for a resumed delivery that already holds its place in the ordering queues |
+| `dispatch:send:ready:legacy-remaining` | STRING | Events admission, completion and recovery | Events senders | Number of inherited ready entries still to consume. Remains zero after migration |
 | `dispatch:send:ready` | LIST | Events admission, completion and recovery | Events senders | One eligible head per ready tenant |
 | `dispatch:send:ready:members` | SET | Events admission, completion and recovery | Events senders | Index of ready heads for duplicate suppression during recovery |
 | `dispatch:sending` / `dispatch:sending:claim_owner` / `dispatch:sending:claimed_at` | LIST / HASH / ZSET | Events senders | Events completion and recovery | Active sends, fenced ownership and recovery deadlines |
 | `dispatch:sending:subscriptions` | HASH | Events senders | Events completion and recovery | Maps each subscription to its reserved tenant head and each reserved or waiting head to its subscription |
 | `dispatch:sending:subscriptions:in-use` | STRING | Events workers | Events workers | Exists while the reservation hash is in use so workers can detect its removal during repair |
-| `dispatch:send:wait:subscription:{subId}` | LIST | Events admission and senders | Events completion | Tenant heads waiting in FIFO order for this subscription |
+| `dispatch:send:wait:subscription:{subId}` | LIST | Events admission and senders | Events completion | Eligible heads waiting on an existing reservation during migration or a target repair |
 | `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
 | `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
 | `dispatch:retry` | ZSET | Events (ZADD) | Events (ZRANGEBYSCORE) | Retry queue (score = timestamp) |
@@ -305,7 +308,7 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Tenant heads that share a subscription wait in a separate FIFO. Releasing the subscription makes its oldest waiter ready, so senders can claim independent work without scanning blocked tenants. Each committed success resets the consecutive failure count, and each terminal failure increments it. The reporting timestamps retain their latest observed values even when replica clocks disagree. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Admission also records every new delivery in its subscription FIFO. A delivery can send once it heads both queues. This preserves the chronological order of system-subscription replays across tenants, including when the first attempt is deferred. Each committed success resets the consecutive failure count, and each terminal failure increments it. A dispatched attempt that schedules a retry updates `last_triggered_at` in the retry transaction. The reporting timestamps retain their latest observed values even when replica clocks disagree. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
 
 Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
 

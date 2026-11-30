@@ -26,7 +26,7 @@ import java.time.Instant;
 public class SubscriptionRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(SubscriptionRepository.class);
-    private static final int MAX_CAS_ATTEMPTS = 128;
+    static final int MAX_CAS_ATTEMPTS = 128;
 
     private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
@@ -93,9 +93,9 @@ public class SubscriptionRepository {
             if (encrypted != null) {
                 row.set("headers", objectMapper.readTree(cryptoService.decrypt(encrypted.asText())));
             }
-            Instant triggered = readTimestamp(row.remove("last_triggered_at"));
-            Instant success = readTimestamp(row.remove("last_success_at"));
-            Instant failure = readTimestamp(row.remove("last_failure_at"));
+            Instant triggered = readTimestamp(objectMapper, row.remove("last_triggered_at"));
+            Instant success = readTimestamp(objectMapper, row.remove("last_success_at"));
+            Instant failure = readTimestamp(objectMapper, row.remove("last_failure_at"));
             Subscription subscription = objectMapper.treeToValue(row, Subscription.class);
             subscription.setLastTriggeredAt(triggered);
             subscription.setLastSuccessAt(success);
@@ -174,8 +174,8 @@ public class SubscriptionRepository {
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
                     disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
-                    putLatestTimestamp(sub, "last_triggered_at", occurredAt);
-                    putLatestTimestamp(sub, "last_failure_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());
                         if (disableEventTask.event().getData() != null) {
@@ -267,8 +267,8 @@ public class SubscriptionRepository {
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
                     sub.put("consecutive_failures", 0);
-                    putLatestTimestamp(sub, "last_triggered_at", occurredAt);
-                    putLatestTimestamp(sub, "last_success_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_success_at", occurredAt);
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
@@ -305,7 +305,7 @@ public class SubscriptionRepository {
         return (int) Math.clamp(count.longValue(), 0L, Integer.MAX_VALUE);
     }
 
-    private Instant readTimestamp(JsonNode value) {
+    private static Instant readTimestamp(ObjectMapper objectMapper, JsonNode value) {
         if (value == null) return null;
         try {
             return objectMapper.treeToValue(value, Instant.class);
@@ -314,8 +314,8 @@ public class SubscriptionRepository {
         }
     }
 
-    private void putLatestTimestamp(ObjectNode row, String field, Instant occurredAt) {
-        Instant stored = readTimestamp(row.get(field));
+    static void putLatestTimestamp(ObjectMapper objectMapper, ObjectNode row, String field, Instant occurredAt) {
+        Instant stored = readTimestamp(objectMapper, row.get(field));
         if (stored == null || occurredAt.isAfter(stored)) row.put(field, occurredAt.toString());
     }
 
