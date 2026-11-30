@@ -20,11 +20,19 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
-## [Unreleased]
+## [0.1.25.31] — 2026-11-30
+
+Includes PR #195 and PR #196. Ship together with `cycles-server-admin` 0.1.25.57, which applies the same allowlist rules when subscriptions are created or updated.
 
 ### Fixed
 
-- `allowed_url_patterns` matching is compatible with the admin plane again while keeping the host pinned. In a pattern such as `https://*.example.com/*`, the path wildcard spans path segments and also allows a query and fragment. Scheme-less and `*://` patterns match either web scheme, and Unicode hostnames in patterns match their punycode form. PR #195 had made such URLs fail permanently at delivery.
+- Recovering a saved terminal response:
+  - Recovery validates the saved subscription and outcome, including receipts written by 0.1.25.30. An incompatible receipt is moved to the delivery dead-letter queue together with the exact stored record.
+  - Failure alerts are written to the outbox only when the result is finalized.
+  - If the subscription stays corrupt, the delivery result and its required failure event are kept, and only that subscription's health counters are skipped.
+  - A nonpositive `disable_after_failures` uses the protocol default of 10.
+- A retry whose schedule fails to save keeps its attempt, dispatch time and deadline on the delivery, and recovery schedules it before any further POST.
+- `allowed_url_patterns` matching is compatible with the admin plane again while keeping the host pinned. In a pattern such as `https://*.example.com/*`, the path wildcard spans path segments and also allows a query and fragment. Scheme-less and `*://` patterns match either web scheme, and Unicode hostnames in patterns match their punycode form. A host wildcard can never match across into the path, query or user-info.
 - A corrupt subscription record now fails its deliveries with reason `subscription_corrupt`. Before, the deliveries were dead-lettered as corrupt delivery records.
 - Saved attempt checkpoints:
   - A checkpoint is never written over a retry that already committed.
