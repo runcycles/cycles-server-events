@@ -59,6 +59,7 @@ public class DeliveryRepository {
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
             DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA
             + "local ok, result = pcall(function()\n" + CHECK_OWNED_DELIVERY_LUA + """
+            if ARGV[10] ~= '' and current ~= ARGV[10] then return -7 end
             if ARGV[6] == 'SEND' and not redis.call('LPOS', KEYS[6], ARGV[2]) then error('Owned send is missing from the in-flight list') end
             if ARGV[7] == 'present' and redis.pcall('GET', KEYS[11]) ~= ARGV[8] then return -5 end
             if ARGV[7] == 'absent' and redis.pcall('EXISTS', KEYS[11]) ~= 0 then return -5 end
@@ -121,6 +122,15 @@ public class DeliveryRepository {
                     throw new CorruptDeliveryRecordException(deliveryId, "next_retry_at is outside the supported range", invalidTime);
                 }
             }
+            var health = delivery.getTerminalHealth();
+            if (health != null && !health.matches(delivery)) {
+                throw new CorruptDeliveryRecordException(deliveryId, "terminal checkpoint conflicts with delivery", null, data);
+            }
+            if (delivery.getRetryCommit() != null && (delivery.getStatus() != DeliveryStatus.RETRYING || delivery.getNextRetryAt() == null
+                    || !delivery.getSubscriptionId().equals(delivery.getRetryCommit().subscriptionId()))) {
+                throw new CorruptDeliveryRecordException(deliveryId, "retry checkpoint conflicts with delivery", null, data);
+            }
+            if (health != null || delivery.getRetryCommit() != null) delivery.setCheckpointSnapshot(data);
             return delivery;
         } catch (JedisDataException redisError) {
             if (redisError.getMessage().startsWith("WRONGTYPE")) {
@@ -148,12 +158,15 @@ public class DeliveryRepository {
             if (current == null) return null;
             ObjectNode row = objectMapper.readerFor(ObjectNode.class)
                     .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(current);
+            if (row == null) throw new CorruptDeliveryRecordException(claim.deliveryId(), "stored delivery is null", null, current);
             String existing = row.path("trace_id").textValue();
             String selected = TraceContext.isValidTraceId(existing) ? existing : candidate;
             row.put("trace_id", selected);
             Object result = jedis.eval(SAVE_TRACE_LUA, List.of(key, claim.ownerKey()), List.of(
                     objectMapper.writeValueAsString(row), claim.deliveryId(), claim.claimToken(), current, claim.commitTarget()));
             if (Long.valueOf(-6L).equals(result)) throw new DeliveryTargetChangedException();
+            if (Long.valueOf(-4L).equals(result)) throw new CorruptDeliveryRecordException(
+                    claim.deliveryId(), "stored delivery status is invalid", null, current);
             return Long.valueOf(1L).equals(result) ? selected : null;
         } catch (JsonProcessingException invalid) {
             throw new CorruptDeliveryRecordException(claim.deliveryId(), "stored delivery JSON is invalid", invalid);
@@ -180,32 +193,12 @@ public class DeliveryRepository {
         if (delivery.getStatus() != DeliveryStatus.SUCCESS && delivery.getStatus() != DeliveryStatus.FAILED) {
             throw new IllegalArgumentException("terminal checkpoint requires a finished delivery");
         }
-        Delivery checkpoint = delivery.withTerminalHealth(health);
-        boolean saved = writeOwned(checkpoint, claim);
-        if (saved && health.failed() != null) stageCheckpointFailure(checkpoint, claim, health);
-        return saved;
+        return writeOwned(delivery.withTerminalHealth(health), claim);
     }
 
-    // The checkpoint is already durable if the outbox is unavailable. In that case normal
-    // reconciliation still owns the mandatory event. Otherwise the publisher may run immediately.
-    private void stageCheckpointFailure(Delivery checkpoint, ClaimedDelivery claim, Delivery.TerminalHealth health) {
-        var task = health.failed();
-        try (Jedis jedis = jedisPool.getResource()) {
-            jedis.eval("""
-                    if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] or redis.call('GET', KEYS[1]) ~= ARGV[3] then return 0 end
-                    redis.call('ZCARD', KEYS[4])
-                    redis.call('SET', KEYS[3], ARGV[4], 'NX')
-                    redis.call('ZADD', KEYS[4], ARGV[5], ARGV[6])
-                    redis.call('SET', KEYS[1], ARGV[7], 'KEEPTTL')
-                    return 1
-                    """, List.of("delivery:" + claim.deliveryId(), claim.ownerKey(),
-                            EventRepository.dispatcherOutboxTaskKey(task.taskId()), EventRepository.DISPATCHER_OUTBOX_PENDING_KEY),
-                    List.of(claim.deliveryId(), claim.claimToken(), objectMapper.writeValueAsString(checkpoint),
-                            objectMapper.writeValueAsString(task), Long.toString(task.createdAt().toEpochMilli()), task.taskId(),
-                            objectMapper.writeValueAsString(checkpoint.withTerminalHealth(health.withStagedFailure()))));
-        } catch (JedisException | JsonProcessingException unavailable) {
-            LOG.warn("Terminal failure event retained in delivery checkpoint: delivery_id={}", safe(claim.deliveryId()), unavailable);
-        }
+    public boolean checkpointRetry(Delivery delivery, ClaimedDelivery claim, Delivery.RetryCommit receipt) {
+        requireOwnedInputs(delivery, claim);
+        return writeOwned(delivery.withRetryCommit(receipt), claim);
     }
 
     private boolean writeOwned(Delivery delivery, ClaimedDelivery claim) {
@@ -255,7 +248,7 @@ public class DeliveryRepository {
             throw new IllegalArgumentException("next retry time must be non-negative");
         }
         try {
-            String json = objectMapper.writeValueAsString(delivery);
+            String json = objectMapper.writeValueAsString(delivery.withRetryCommit(null));
             boolean recordDispatch = requestDispatched && delivery.getSubscriptionId() != null;
             String deliveryKey = "delivery:" + delivery.getDeliveryId();
             String subscriptionKey = recordDispatch ? "webhook:" + delivery.getSubscriptionId() : deliveryKey;
@@ -278,7 +271,8 @@ public class DeliveryRepository {
                     updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA, keys, List.of(json,
                             claim.deliveryId(), claim.claimToken(), Long.toString(nextRetryAtMillis),
                             requestDispatched ? "sent" : "unsent", claim.stage().name(), trigger.mode(),
-                            trigger.current(), trigger.replacement(), target));
+                            trigger.current(), trigger.replacement(),
+                            delivery.getCheckpointSnapshot() == null ? "" : delivery.getCheckpointSnapshot(), target));
                 } catch (JedisAccessControlException denied) {
                     // Redis rejects EVAL's declared keys before running the script. Retry that
                     // specific rejection once without the optional subscription key.
@@ -290,6 +284,7 @@ public class DeliveryRepository {
                 // Redis returns this conflict before making any changes.
                 if (!Long.valueOf(-5L).equals(updated)) break;
             }
+            if (Long.valueOf(-7L).equals(updated)) throw new IllegalStateException("Retry checkpoint changed during recovery");
             if (Long.valueOf(2L).equals(updated)) {
                 LOG.warn("Webhook retry committed without updating last_triggered_at: delivery_id={} subscription_id={}",
                         safe(delivery.getDeliveryId()), safe(delivery.getSubscriptionId()));
@@ -326,7 +321,8 @@ public class DeliveryRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String current = jedis.get(key);
             if (current == null) return new TriggerUpdate("absent", "", "");
-            var snapshot = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(current);
+            var snapshot = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(current);
             if (!(snapshot instanceof ObjectNode subscription)) return TriggerUpdate.OMIT;
             SubscriptionRepository.putLatestTimestamp(objectMapper, subscription, "last_triggered_at", dispatchedAt);
             return new TriggerUpdate("present", current, objectMapper.writeValueAsString(subscription));
@@ -347,10 +343,18 @@ public class DeliveryRepository {
     /** Signals deterministic stored-data corruption, distinct from Redis availability failures. */
     public static final class CorruptDeliveryRecordException extends IllegalStateException {
         private final String deliveryId;
+        private final String snapshot;
+
+        public String snapshot() { return snapshot; }
 
         public CorruptDeliveryRecordException(String deliveryId, String message, Throwable cause) {
+            this(deliveryId, message, cause, null);
+        }
+
+        private CorruptDeliveryRecordException(String deliveryId, String message, Throwable cause, String snapshot) {
             super(message, cause);
             this.deliveryId = deliveryId;
+            this.snapshot = snapshot;
         }
 
         public String deliveryId() {

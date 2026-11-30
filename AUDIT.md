@@ -1,5 +1,12 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## Recovery of stored webhook attempts and URL allowlist matching
+
+- Terminal recovery validates the saved subscription and outcome, including receipts written by 0.1.25.30. An incompatible receipt enters the delivery dead-letter queue under its claim token and exact stored record. Failure alerts enter the outbox during finalization. Recovery honors the earlier version's record of an already staged event.
+- A corrupt subscription blocks dispatch. If corruption occurs after HTTP and persists into recovery, finalization checks the corrupt snapshot again in Redis, preserves the delivery result and required failure event, and skips health counters for that subscription. A repaired subscription can receive its health update. Legacy nonpositive disable thresholds use the protocol default of 10.
+- A failed retry schedule can persist its attempt, dispatch time and deadline on the delivery. Recovery finishes scheduling before another POST. Both kinds of fallback retain the original Redis error if the checkpoint write also fails.
+- URL allowlist checks use the destination's canonical authority, path and query. A wildcard in the hostname cannot consume another URL component. Transport errors preserve the HTTP client's diagnostic message. A corrupt status during trace binding enters the existing quarantine path.
+
 ## 2026-11-30 — Webhook response recovery and destination validation in 0.1.25.30
 
 Terminal HTTP outcomes carry their original dispatch and completion timestamps through recovery. When subscription finalization fails, the worker saves the terminal status, attempt count and pending health work under the active owner and target fence. The same subscription reservation protects recovery, which completes accounting and stages any required lifecycle events. The Redis checkpoint follows the delivery TTL.

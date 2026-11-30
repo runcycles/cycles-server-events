@@ -145,7 +145,11 @@ public class DispatchLoop {
 
     private void quarantine(ClaimedDelivery claim, RuntimeException corrupt) {
         String eventId = corrupt instanceof CorruptEventRecordException event ? event.eventId() : null;
-        if (queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId)) {
+        String snapshot = corrupt instanceof CorruptDeliveryRecordException delivery ? delivery.snapshot() : null;
+        boolean quarantined = snapshot == null
+                ? queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId)
+                : queueRepository.deadLetterCorruptOwned(claim, System.currentTimeMillis(), eventId, snapshot);
+        if (quarantined) {
             metrics.recordDeliveryDeadLettered(eventId == null ? "corrupt_record" : "corrupt_event");
             LOG.error("Corrupt webhook delivery quarantined: delivery_id={} failed_queue={} reason={}",
                     safe(claim.deliveryId()), DeliveryQueueRepository.FAILED_KEY, safe(corrupt.getMessage()));

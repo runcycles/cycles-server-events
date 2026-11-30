@@ -105,11 +105,37 @@ public class Delivery {
     @With
     private TerminalHealth terminalHealth;
 
+    // Stored only if persisting the retry schedule failed after the attempt.
+    @JsonProperty("_retry_commit")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @With
+    private RetryCommit retryCommit;
+
+    public record RetryCommit(String subscriptionId, String tenantId, int maxRetries, Instant dispatchedAt) {}
+
+    // Keep the exact stored bytes for a compare-and-set when reconciling an existing receipt.
+    @JsonIgnore
+    private String checkpointSnapshot;
+
     public record TerminalHealth(String subscriptionId, String tenantId, Instant dispatchedAt,
                                  int disableAfter, DispatcherEventTask disabled, DispatcherEventTask failed,
-                                 boolean failureStaged) {
-        public TerminalHealth withStagedFailure() {
-            return new TerminalHealth(subscriptionId, tenantId, dispatchedAt, disableAfter, disabled, failed, true);
+                                 boolean failureStaged, DeliveryStatus outcome) {
+        public TerminalHealth {
+            if (failed != null && disableAfter <= 0) disableAfter = 10;
+        }
+
+        public TerminalHealth(String subscriptionId, String tenantId, Instant dispatchedAt, int disableAfter,
+                              DispatcherEventTask disabled, DispatcherEventTask failed, boolean failureStaged) {
+            this(subscriptionId, tenantId, dispatchedAt, disableAfter, disabled, failed, failureStaged,
+                    failed == null ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
+        }
+
+        public boolean matches(Delivery delivery) {
+            // Older receipts encode their outcome solely through the mandatory failure tasks.
+            DeliveryStatus taskOutcome = failed == null ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED;
+            return (outcome == null || outcome == taskOutcome) && delivery.getStatus() == taskOutcome
+                    && delivery.getCompletedAt() != null && delivery.getSubscriptionId().equals(subscriptionId)
+                    && (failed == null) == (disabled == null) && (!failureStaged || failed != null);
         }
     }
 

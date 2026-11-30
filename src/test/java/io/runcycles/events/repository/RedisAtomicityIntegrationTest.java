@@ -1309,32 +1309,77 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
-    @ParameterizedTest
-    @CsvSource({"200,false", "503,false", "200,true", "503,true"})
-    void terminalResponseSurvivesHealthFailureWithoutAnotherSend(int code, boolean concurrentEdits) throws Exception {
+    private void seedPending(Jedis db, String webhook) throws Exception {
+        db.set("webhook:sub", webhook);
+        db.set("webhook:secret:sub", "test");
+        var row = Delivery.builder().deliveryId("del").eventId("evt").eventType("tenant.created")
+                .subscriptionId("sub").attemptedAt(Instant.now()).attempts(0).status(DeliveryStatus.PENDING).build();
+        db.set("delivery:del", mapper.writeValueAsString(row));
+        db.set("event:evt", mapper.writeValueAsString(Event.builder().eventId("evt").eventType("tenant.created")
+                .category("tenant").tenantId("tenant").timestamp(Instant.now())
+                .data(Map.of("tenant_id", "tenant", "new_status", "ACTIVE")).build()));
+    }
+
+    @Test
+    void retryScheduleRecoveryUsesSavedAttemptBeforeSendingAgain() throws Exception {
         var queue = new DeliveryQueueRepository(pool);
         var store = new DeliveryRepository(pool, mapper);
-        var metrics = new CyclesMetrics(new SimpleMeterRegistry(), true);
-        var healthMapper = spy(mapper);
-        var subscriptions = new SubscriptionRepository(pool, healthMapper, new CryptoService("", true));
         var transport = mock(Transport.class);
-        var handler = new DeliveryHandler(store, new EventRepository(pool, mapper), subscriptions, queue,
+        var metrics = new CyclesMetrics(new SimpleMeterRegistry(), true);
+        var handler = new DeliveryHandler(store, new EventRepository(pool, mapper),
+                new SubscriptionRepository(pool, mapper, new CryptoService("", true)), queue,
                 transport, metrics, new EventPayloadValidator(metrics), mock(WebhookUrlGuard.class), 86_400_000);
         try (var db = pool.getResource()) {
-            String webhook = "{\"subscription_id\":\"sub\",\"tenant_id\":\"__system__\",\"status\":\"ACTIVE\","
-                    + "\"url\":\"https://example.test\",\"retry_policy\":{\"max_retries\":0,\"initial_delay_ms\":100}}";
-            db.set("webhook:sub", webhook);
-            db.set("webhook:secret:sub", "test");
-            var row = Delivery.builder().deliveryId("del").eventId("evt").eventType("tenant.created")
-                    .subscriptionId("sub").attemptedAt(Instant.now()).attempts(0).status(DeliveryStatus.PENDING).build();
-            db.set("delivery:del", mapper.writeValueAsString(row));
-            db.set("event:evt", mapper.writeValueAsString(Event.builder().eventId("evt").eventType("tenant.created")
-                    .category("tenant").tenantId("tenant").timestamp(Instant.now())
-                    .data(Map.of("tenant_id", "tenant", "new_status", "ACTIVE")).build()));
-            var result = TransportResult.builder().statusCode(code).success(code == 200).latencyMs(1).build();
-            var returnedAt = new java.util.concurrent.atomic.AtomicReference<Instant>();
-            var remainingEdits = new AtomicInteger(SubscriptionRepository.MAX_CAS_ATTEMPTS);
+            seedPending(db, "{\"subscription_id\":\"sub\",\"tenant_id\":\"__system__\",\"status\":\"ACTIVE\","
+                    + "\"url\":\"https://example.test\",\"retry_policy\":{\"max_retries\":1,\"initial_delay_ms\":100}}");
+            db.lpush("dispatch:pending", "del");
+            queue.enqueueForSend(queue.claimPending(1), "tenant");
+            var claim = queue.claimReady();
+            when(transport.deliver(any(), any(), anyString(), any(), any())).thenAnswer(call -> {
+                db.set("dispatch:retry", "under repair");
+                return TransportResult.builder().statusCode(503).latencyMs(1).build();
+            });
+            assertThatThrownBy(() -> handler.handle(claim)).isInstanceOf(IllegalStateException.class);
+            var saved = store.findById("del");
+            assertThat(saved.getAttempts()).isOne();
+            assertThat(saved.getRetryCommit().dispatchedAt()).isNotNull();
+            assertThatThrownBy(() -> handler.handle(claim)).isInstanceOf(IllegalStateException.class);
+            db.del("dispatch:retry");
+            db.set("event:evt", "{broken"); // scheduling only needs the stored HTTP outcome
+            assertThat(queue.deferOwned(claim)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("del");
+            var admission = queue.claimPending(1);
+            queue.enqueueForSend(admission, handler.routingTenant(admission));
+            assertThat(handler.handle(queue.claimReady())).isEqualTo(DeliveryQueueRepository.TenantPosition.CLAIM_RESOLVED);
+            assertThat(store.findById("del").getRetryCommit()).isNull();
+            assertThat(db.zscore("dispatch:retry", "del")).isEqualTo((double)saved.getNextRetryAt().toEpochMilli());
+            org.mockito.Mockito.verify(transport).deliver(any(), any(), anyString(), any(), any());
+        }
+    }
+
+    /** One delivered HTTP result whose subscription finalization initially failed. */
+    private class TerminalRecovery {
+        final DeliveryQueueRepository queue = new DeliveryQueueRepository(pool);
+        final DeliveryRepository store = new DeliveryRepository(pool, mapper);
+        final Transport transport = mock(Transport.class);
+        final DeliveryHandler handler;
+        final Jedis db;
+        final String webhook = "{\"subscription_id\":\"sub\",\"tenant_id\":\"__system__\",\"status\":\"ACTIVE\","
+                + "\"url\":\"https://example.test\",\"retry_policy\":{\"max_retries\":0,\"initial_delay_ms\":100}}";
+        Instant returnedAt;
+
+        TerminalRecovery(Jedis db, int code, boolean concurrentEdits) throws Exception {
+            this.db = db;
+            var metrics = new CyclesMetrics(new SimpleMeterRegistry(), true);
+            var healthMapper = spy(mapper);
+            var subscriptions = new SubscriptionRepository(pool, healthMapper, new CryptoService("", true));
+            var events = new EventRepository(pool, mapper);
+            ReflectionTestUtils.setField(events, "eventTtlDays", 90);
+            handler = new DeliveryHandler(store, events, subscriptions, queue,
+                    transport, metrics, new EventPayloadValidator(metrics), mock(WebhookUrlGuard.class), 86_400_000);
+            seedPending(db, webhook);
             if (concurrentEdits) {
+                var remainingEdits = new AtomicInteger(SubscriptionRepository.MAX_CAS_ATTEMPTS);
                 doAnswer(call -> {
                     int revision = remainingEdits.getAndDecrement();
                     if (revision > 0) db.set("webhook:sub", webhook.substring(0, webhook.length() - 1) + ",\"revision\":" + revision + "}");
@@ -1342,41 +1387,108 @@ class RedisAtomicityIntegrationTest {
                 }).when(healthMapper).writeValueAsString(any(ObjectNode.class));
             }
             when(transport.deliver(any(), any(), anyString(), any(), any())).thenAnswer(call -> {
-                var sent = (Delivery) call.getArgument(3);
+                Delivery sent = call.getArgument(3);
                 assertThat(store.findById("del").getTraceId()).isEqualTo(sent.getTraceId());
                 Thread.sleep(20);
-                returnedAt.set(Instant.now());
+                returnedAt = Instant.now();
                 if (!concurrentEdits) db.set("webhook:sub", "{broken");
-                return result;
-            }).thenReturn(result);
+                return TransportResult.builder().statusCode(code).success(code == 200).latencyMs(1).build();
+            });
             db.lpush("dispatch:pending", "del");
-            queue.enqueueForSend(queue.claimPending(1), "tenant");
-            var first = queue.claimReady();
+            var first = claim();
             assertThatThrownBy(() -> handler.handle(first)).isInstanceOf(IllegalStateException.class);
-            assertThat(store.findById("del").getStatus()).isEqualTo(code == 200 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
-            assertThat(store.findById("del").getTerminalHealth()).isNotNull();
-            assertThat(store.findById("del").getAttempts()).isOne();
-            if (code == 503) {
-                assertThat(store.findById("del").getTerminalHealth().failureStaged()).isTrue();
-                assertThat(db.zcard(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY)).isOne();
-                // Simulate a publisher consuming the event before the subscription becomes writable.
-                var staged = store.findById("del").getTerminalHealth().failed();
-                assertThat(new EventRepository(pool, mapper).ackDispatcherEvent(staged.taskId())).isTrue();
-            }
-            assertThat(queue.deferOwned(first)).isTrue();
-            if (!concurrentEdits) db.set("webhook:sub", webhook);
-            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("del");
-            queue.enqueueForSend(queue.claimPending(1), "tenant");
-            var second = queue.claimReady();
-            assertThat(queue.ack(second, handler.handle(second))).isTrue();
-            assertThat(store.findById("del").getStatus()).isEqualTo(code == 200 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
-            assertThat(store.findById("del").getTerminalHealth()).isNull();
-            assertThat(db.get("webhook:sub")).contains(code == 200 ? "\"last_success_at\"" : "\"last_failure_at\"");
-            Instant triggered = Instant.parse(mapper.readTree(db.get("webhook:sub")).path("last_triggered_at").asText());
-            assertThat(triggered).isBefore(returnedAt.get());
+            var delivery = store.findById("del");
+            assertThat(delivery.getStatus()).isEqualTo(code == 200 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
+            assertThat(delivery.getAttempts()).isOne();
+            assertThat(delivery.getTerminalHealth().failureStaged()).isFalse();
             assertThat(db.zcard(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY)).isZero();
-            if (concurrentEdits) assertThat(mapper.readTree(db.get("webhook:sub")).path("revision").asInt()).isOne();
-            org.mockito.Mockito.verify(transport, org.mockito.Mockito.times(1)).deliver(any(), any(), anyString(), any(), any());
+            assertThat(queue.deferOwned(first)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("del");
+        }
+
+        DeliveryQueueRepository.ClaimedDelivery claim() {
+            var admission = queue.claimPending(1);
+            queue.enqueueForSend(admission, handler.routingTenant(admission));
+            return queue.claimReady();
+        }
+
+        void reconcile() {
+            var claim = claim();
+            assertThat(queue.ack(claim, handler.handle(claim))).isTrue();
+            assertThat(store.findById("del").getTerminalHealth()).isNull();
+            assertThat(db.zcard(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY)).isZero();
+            org.mockito.Mockito.verify(transport).deliver(any(), any(), anyString(), any(), any());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"200,false", "503,false", "200,true", "503,true"})
+    void terminalResponseSurvivesHealthFailureWithoutAnotherSend(int code, boolean concurrentEdits) throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, code, concurrentEdits);
+            if (!concurrentEdits) db.set("webhook:sub", recovery.webhook);
+            recovery.reconcile();
+            var health = mapper.readTree(db.get("webhook:sub"));
+            assertThat(health.has(code == 200 ? "last_success_at" : "last_failure_at")).isTrue();
+            assertThat(Instant.parse(health.path("last_triggered_at").asText())).isBefore(recovery.returnedAt);
+            if (concurrentEdits) assertThat(health.path("revision").asInt()).isOne();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"200,false", "503,false", "503,true"})
+    void permanentCorruptionSkipsHealthAndPreservesTheFinalOutcome(int code, boolean wrongType) throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, code, false);
+            var checkpoint = recovery.store.findById("del").getTerminalHealth();
+            if (wrongType) {
+                db.del("webhook:sub");
+                db.rpush("webhook:sub", "corrupt");
+            }
+            recovery.reconcile();
+            if (wrongType) assertThat(db.lindex("webhook:sub", 0)).isEqualTo("corrupt");
+            else assertThat(db.get("webhook:sub")).isEqualTo("{broken");
+            if (code == 503) assertThat(db.exists("event:" + checkpoint.failed().event().getEventId())).isTrue();
+        }
+    }
+
+    @Test
+    void legacyReceiptHonorsItsStagedEventAndNormalizesItsThreshold() throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, 503, false);
+            var event = recovery.store.findById("del").getTerminalHealth().failed().event();
+            var row = (ObjectNode)mapper.readTree(db.get("delivery:del"));
+            var receipt = (ObjectNode)row.get("_terminal_health");
+            receipt.remove("outcome");
+            receipt.put("failureStaged", true);
+            receipt.put("disableAfter", 0);
+            db.set("delivery:del", mapper.writeValueAsString(row));
+            db.set("webhook:sub", recovery.webhook);
+            recovery.reconcile();
+            assertThat(mapper.readTree(db.get("webhook:sub")).path("consecutive_failures").asInt()).isOne();
+            assertThat(db.exists("event:" + event.getEventId())).isFalse();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"subscription_id,replacement", "status,SUCCESS"})
+    void inconsistentCheckpointQuarantineRequiresTheExactSnapshot(String field, String value) throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, 503, false);
+            var event = recovery.store.findById("del").getTerminalHealth().failed().event();
+            var row = (ObjectNode)mapper.readTree(db.get("delivery:del"));
+            row.put(field, value);
+            String invalid = mapper.writeValueAsString(row);
+            db.set("delivery:del", invalid);
+            var admission = recovery.queue.claimPending(1);
+            assertThatThrownBy(() -> recovery.handler.routingTenant(admission))
+                    .isInstanceOfSatisfying(DeliveryRepository.CorruptDeliveryRecordException.class,
+                            corrupt -> assertThat(corrupt.snapshot()).isEqualTo(invalid));
+            assertThat(recovery.queue.deadLetterCorruptOwned(admission, 1, null, "obsolete snapshot")).isFalse();
+            assertThat(recovery.queue.deadLetterCorruptOwned(admission, 2, null, invalid)).isTrue();
+            assertThat(db.llen("dispatch:failed")).isOne();
+            assertThat(db.zcard(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY)).isZero();
+            assertThat(db.exists("event:" + event.getEventId())).isFalse();
         }
     }
 

@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisDataException;
 
 import java.time.DateTimeException;
 import java.time.Duration;
@@ -31,17 +32,25 @@ public class SubscriptionRepository {
     static final int MAX_CAS_ATTEMPTS = 128;
     private static final Duration HEALTH_REPAIR_HORIZON = Duration.ofDays(365);
 
+    // Compare even a corrupt snapshot so a concurrent repair never loses a health update.
+    private static final String CHECK_HEALTH_SNAPSHOT_LUA = """
+            if ARGV[3] == 'wrongtype' then
+              local kind = redis.call('TYPE', KEYS[2]).ok
+              if kind == 'string' or kind == 'none' then return 0 end
+            else
+              local subscription = redis.call('GET', KEYS[2])
+              if ARGV[3] == '0' then
+                if subscription then return 0 end
+              elseif subscription ~= ARGV[4] then return 0 end
+            end
+            """;
+
     private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
             local delivery = redis.call('GET', KEYS[1])
             if not delivery then return -2 end
             if delivery ~= ARGV[1] then return 0 end
-            local subscription = redis.call('GET', KEYS[2])
-            if ARGV[3] == '0' then
-              if subscription then return 0 end
-            elseif not subscription or subscription ~= ARGV[4] then
-              return 0
-            end
+            """ + CHECK_HEALTH_SNAPSHOT_LUA + """
             redis.call('ZCARD', KEYS[4]) -- validate the outbox before committing a terminal state
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
             if ARGV[15] ~= 'staged' then
@@ -65,12 +74,7 @@ public class SubscriptionRepository {
             local delivery = redis.call('GET', KEYS[1])
             if not delivery then return -2 end
             if delivery ~= ARGV[1] then return 0 end
-            local subscription = redis.call('GET', KEYS[2])
-            if ARGV[3] == '0' then
-              if subscription then return 0 end
-            elseif not subscription or subscription ~= ARGV[4] then
-              return 0
-            end
+            """ + CHECK_HEALTH_SNAPSHOT_LUA + """
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
             if ARGV[3] == '1' then
               redis.call('SET', KEYS[2], ARGV[5], 'KEEPTTL')
@@ -93,7 +97,7 @@ public class SubscriptionRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String data = jedis.get("webhook:" + subscriptionId);
             if (data == null) return null;
-            ObjectNode row = (ObjectNode) objectMapper.readTree(data);
+            ObjectNode row = readStoredSubscription(data, subscriptionId);
             JsonNode encrypted = row.remove("encrypted_headers");
             if (encrypted != null) {
                 row.set("headers", objectMapper.readTree(cryptoService.decrypt(encrypted.asText())));
@@ -102,10 +106,18 @@ public class SubscriptionRepository {
             Instant success = readTimestamp(objectMapper, row.remove("last_success_at"));
             Instant failure = readTimestamp(objectMapper, row.remove("last_failure_at"));
             Subscription subscription = objectMapper.treeToValue(row, Subscription.class);
+            subscription.setSubscriptionId(subscriptionId); // legacy rows can rely on the Redis key for identity
             subscription.setLastTriggeredAt(triggered);
             subscription.setLastSuccessAt(success);
             subscription.setLastFailureAt(failure);
             return subscription;
+        } catch (JsonProcessingException invalid) {
+            throw new CorruptSubscriptionException(invalid);
+        } catch (CorruptSubscriptionException corrupt) {
+            throw corrupt;
+        } catch (JedisDataException redisFailure) {
+            if (redisFailure.getMessage().startsWith("WRONGTYPE")) throw new CorruptSubscriptionException(redisFailure);
+            throw redisFailure;
         } catch (Exception e) {
             LOG.error("Failed to read webhook subscription: subscription_id={}", safe(subscriptionId), e);
             throw new IllegalStateException("Failed to read webhook subscription", e);
@@ -172,15 +184,15 @@ public class SubscriptionRepository {
                 if (!isTransitionableDelivery(currentDelivery, claim, failedDelivery)) {
                     return new TerminalFailureUpdate(false, true, false, 0, false, null);
                 }
-                String currentSubscription = jedis.get(subscriptionKey);
-                boolean subscriptionFound = currentSubscription != null;
+                HealthSnapshot snapshot = readHealth(jedis, subscriptionId, failedDelivery.getTerminalHealth() != null);
+                boolean subscriptionFound = snapshot.row() != null;
                 int failures = 0;
                 boolean disabledNow = false;
                 WebhookStatus previousStatus = null;
                 String updatedSubscription = "";
                 String disableTaskJson = "";
                 if (subscriptionFound) {
-                    ObjectNode sub = requireObject(currentSubscription);
+                    ObjectNode sub = snapshot.row();
                     // The queue serializes this subscription across replicas. Their clocks can disagree.
                     failures = (int) Math.min((long) failureCount(sub) + 1, Integer.MAX_VALUE);
                     JsonNode thresholdNode = sub.path("disable_after_failures");
@@ -196,10 +208,11 @@ public class SubscriptionRepository {
                     putLatestTimestamp(objectMapper, sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());
-                        if (disableEventTask.event().getData() != null) {
-                            disableEventTask.event().getData().put("previous_status", previous);
+                        ObjectNode disableTask = objectMapper.valueToTree(disableEventTask);
+                        if (disableTask.path("event").path("data") instanceof ObjectNode data) {
+                            data.put("previous_status", previous);
                         }
-                        disableTaskJson = objectMapper.writeValueAsString(disableEventTask);
+                        disableTaskJson = objectMapper.writeValueAsString(disableTask);
                     }
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
@@ -214,8 +227,8 @@ public class SubscriptionRepository {
                 java.util.List<String> args = java.util.List.of(
                         currentDelivery,
                         failedDeliveryJson,
-                        subscriptionFound ? "1" : "0",
-                        subscriptionFound ? currentSubscription : "",
+                        snapshot.mode(),
+                        snapshot.raw(),
                         deliveryTaskJson,
                         Long.toString(deliveryFailedEventTask.createdAt().toEpochMilli()),
                         deliveryFailedEventTask.taskId(),
@@ -281,11 +294,11 @@ public class SubscriptionRepository {
                 if (!isTransitionableDelivery(currentDelivery, claim, successfulDelivery)) {
                     return new DeliverySuccessUpdate(false, true, false);
                 }
-                String currentSubscription = jedis.get(subscriptionKey);
-                boolean subscriptionFound = currentSubscription != null;
+                HealthSnapshot snapshot = readHealth(jedis, subscriptionId, successfulDelivery.getTerminalHealth() != null);
+                boolean subscriptionFound = snapshot.row() != null;
                 String updatedSubscription = "";
                 if (subscriptionFound) {
-                    ObjectNode sub = requireObject(currentSubscription);
+                    ObjectNode sub = snapshot.row();
                     sub.put("consecutive_failures", 0);
                     putLatestTimestamp(objectMapper, sub, "last_triggered_at", successfulDelivery.dispatchTimeOr(occurredAt));
                     putLatestTimestamp(objectMapper, sub, "last_success_at", occurredAt);
@@ -295,8 +308,8 @@ public class SubscriptionRepository {
                         java.util.List.of(deliveryKey, subscriptionKey,
                                 claim.ownerKey()),
                         java.util.List.of(currentDelivery, successfulDeliveryJson,
-                                subscriptionFound ? "1" : "0",
-                                subscriptionFound ? currentSubscription : "",
+                                snapshot.mode(),
+                                snapshot.raw(),
                                 updatedSubscription, claim.deliveryId(), claim.claimToken()));
                 if (Long.valueOf(-2L).equals(result)) {
                     return new DeliverySuccessUpdate(false, false, subscriptionFound);
@@ -343,16 +356,51 @@ public class SubscriptionRepository {
         }
     }
 
-    private ObjectNode requireObject(String json) throws Exception {
-        JsonNode node = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
-                DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(json);
-        if (!(node instanceof ObjectNode object)) {
-            throw new IllegalStateException("webhook subscription must be a JSON object");
+    private record HealthSnapshot(String mode, String raw, ObjectNode row) {}
+
+    private HealthSnapshot readHealth(Jedis jedis, String subscriptionId, boolean recovering) {
+        String key = "webhook:" + subscriptionId;
+        String raw;
+        try {
+            raw = jedis.get(key);
+        } catch (JedisDataException error) {
+            if (!recovering || !error.getMessage().startsWith("WRONGTYPE")) throw error;
+            LOG.warn("Skipping health update for wrong-type subscription: key={}", safe(key));
+            return new HealthSnapshot("wrongtype", "", null);
         }
-        return object;
+        if (raw == null) return new HealthSnapshot("0", "", null);
+        try {
+            return new HealthSnapshot("1", raw, readStoredSubscription(raw, subscriptionId));
+        } catch (CorruptSubscriptionException corrupt) {
+            if (!recovering) throw corrupt;
+            LOG.warn("Skipping health update for corrupt subscription: key={}", safe(key));
+            return new HealthSnapshot("corrupt", raw, null);
+        }
+    }
+
+    public static final class CorruptSubscriptionException extends IllegalStateException {
+        CorruptSubscriptionException(Throwable cause) { this("webhook subscription must be a JSON object", cause); }
+        CorruptSubscriptionException(String message, Throwable cause) { super(message, cause); }
+    }
+
+    private ObjectNode readStoredSubscription(String json, String subscriptionId) {
+        try {
+            JsonNode node = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(json);
+            if (node instanceof ObjectNode object) {
+                if (object.has("subscription_id") && !subscriptionId.equals(object.get("subscription_id").textValue())) {
+                    throw new CorruptSubscriptionException("subscription identity differs from its Redis key", null);
+                }
+                return object;
+            }
+        } catch (JsonProcessingException invalid) {
+            throw new CorruptSubscriptionException(invalid);
+        }
+        throw new CorruptSubscriptionException(null);
     }
 
     private boolean isTransitionableDelivery(String json, ClaimedDelivery claim, Delivery result) throws Exception {
+        if (result.getCheckpointSnapshot() != null && !result.getCheckpointSnapshot().equals(json)) return false;
         JsonNode node = objectMapper.readTree(json);
         if (!node.isObject() || !node.path("status").isTextual()) {
             throw new IllegalStateException("webhook delivery must be an object with a valid status");
@@ -365,7 +413,7 @@ public class SubscriptionRepository {
         }
         if (result.getTerminalHealth() != null) {
             if (status != result.getStatus() || !result.getTerminalHealth().subscriptionId().equals(result.getSubscriptionId())
-                    || !result.getSubscriptionId().equals(node.path("_terminal_health").path("subscriptionId").textValue())
+                    || !result.getTerminalHealth().equals(objectMapper.treeToValue(node.get("_terminal_health"), Delivery.TerminalHealth.class))
                     || !result.getCompletedAt().equals(readTimestamp(objectMapper, node.get("completed_at")))) return false;
         } else if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
         String expected = claim.commitTarget();

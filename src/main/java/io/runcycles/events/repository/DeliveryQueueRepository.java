@@ -105,7 +105,7 @@ public class DeliveryQueueRepository {
               if redis.call('TYPE', key).ok ~= 'string' then return false end
               local ok, row = pcall(cjson.decode, redis.call('GET', key))
               return ok and type(row) == 'table' and (row.status == 'SUCCESS' or row.status == 'FAILED')
-                     and not row._terminal_health and not redis.call('LPOS', sending, id)
+                     and not row._terminal_health and not row._retry_commit and not redis.call('LPOS', sending, id)
             end
             local function order_available(index, fifo)
               if not fifo then return true end
@@ -476,6 +476,7 @@ public class DeliveryQueueRepository {
             local lane, successor = prepare_finish(ARGV[7], KEYS[9], KEYS[10], ARGV[1], KEYS[11])
             local payload = ''
             if redis.call('TYPE', KEYS[5]).ok == 'string' then payload = redis.call('GET', KEYS[5]) end
+            if ARGV[8] ~= '' and payload ~= ARGV[8] then return 0 end
             local dead_letter = cjson.encode({
               delivery_id=ARGV[1],
               reason=ARGV[5],
@@ -760,6 +761,10 @@ public class DeliveryQueueRepository {
     }
 
     public boolean deadLetterCorruptOwned(ClaimedDelivery claim, long nowMillis, String corruptEventId) {
+        return deadLetterCorruptOwned(claim, nowMillis, corruptEventId, null);
+    }
+
+    public boolean deadLetterCorruptOwned(ClaimedDelivery claim, long nowMillis, String corruptEventId, String snapshot) {
         requireClaim(claim);
         if (nowMillis < 0) {
             throw new IllegalArgumentException("quarantine time must be non-negative");
@@ -771,7 +776,7 @@ public class DeliveryQueueRepository {
                             SEND_OWNERS, SEND_TIMES),
                     List.of(claim.deliveryId(), claim.claimToken(), Long.toString(nowMillis), Integer.toString(failedMaxLen),
                             corruptEventId == null ? "corrupt_record" : "corrupt_event",
-                            corruptEventId == null ? "" : corruptEventId, claim.stage().name()));
+                            corruptEventId == null ? "" : corruptEventId, claim.stage().name(), snapshot == null ? "" : snapshot));
             return Long.valueOf(1L).equals(result);
         }
     }

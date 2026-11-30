@@ -77,7 +77,9 @@ class SubscriptionRepositoryTest {
         row.put("encrypted_headers", crypto.encrypt("{\"Authorization\":\"test-token\"}"));
         when(jedis.get("webhook:sub-1")).thenReturn(row.toString());
 
-        assertThat(repository.findById("sub-1").getHeaders()).containsEntry("Authorization", "test-token");
+        Subscription loaded = repository.findById("sub-1");
+        assertThat(loaded.getSubscriptionId()).isEqualTo("sub-1");
+        assertThat(loaded.getHeaders()).containsEntry("Authorization", "test-token");
     }
 
     @Test
@@ -89,13 +91,15 @@ class SubscriptionRepositoryTest {
         assertThat(result).isNull();
     }
 
-    @Test
-    void findById_deserializationError() {
-        when(jedis.get("webhook:sub-bad")).thenReturn("%%%bad-json");
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"%%%bad-json", "null", "[]", "{} {}", "{\"subscription_id\":\"other\"}",
+            "{\"status\":\"ACTIVE\",\"status\":\"PAUSED\"}"})
+    void findById_deserializationError(String json) {
+        when(jedis.get("webhook:sub-bad")).thenReturn(json);
 
         assertThatThrownBy(() -> repository.findById("sub-bad"))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("Failed to read webhook subscription");
+                .isInstanceOf(SubscriptionRepository.CorruptSubscriptionException.class);
     }
 
     @Test
@@ -647,6 +651,59 @@ class SubscriptionRepositoryTest {
                 "sub-1", claimFor(success), success, Instant.now()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Failed to finalize webhook delivery success");
+    }
+
+    @Test
+    void wrongSubscriptionTypeBeforeCheckpointDefersTheInitialTerminalWrite() {
+        var success = successfulDelivery();
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
+        when(jedis.get("webhook:sub-1")).thenThrow(new redis.clients.jedis.exceptions.JedisDataException("WRONGTYPE key"));
+        assertThatThrownBy(() -> repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, Instant.now()))
+                .hasRootCauseMessage("WRONGTYPE key");
+        verify(jedis, never()).eval(anyString(), anyList(), anyList());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"WRONGTYPE bad key", "NOPERM cannot read"})
+    void subscriptionReadClassifiesOnlyCorruptKeyTypes(String message) {
+        var error = new redis.clients.jedis.exceptions.JedisDataException(message);
+        when(jedis.get("webhook:sub-1")).thenThrow(error);
+        if (message.startsWith("WRONGTYPE")) {
+            assertThatThrownBy(() -> repository.findById("sub-1"))
+                    .isInstanceOf(SubscriptionRepository.CorruptSubscriptionException.class);
+        } else {
+            assertThatThrownBy(() -> repository.findById("sub-1")).isSameAs(error);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"corrupt", "wrongtype", "permission", "superseded"})
+    void recoveredSuccessUsesTheObservedHealthAndReceiptSnapshots(String state) throws Exception {
+        var success = successfulDelivery().withTerminalHealth(new Delivery.TerminalHealth("sub-1", "tenant", Instant.EPOCH,
+                0, null, null, false));
+        success.setCompletedAt(Instant.now());
+        String raw = objectMapper.writeValueAsString(success);
+        success.setCheckpointSnapshot(raw);
+        when(jedis.get("delivery:del-1")).thenReturn(state.equals("superseded") ? "{}" : raw);
+        if (state.equals("superseded")) {
+            assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isFalse();
+            verify(jedis, never()).get("webhook:sub-1");
+            return;
+        }
+        if (state.equals("corrupt")) {
+            when(jedis.get("webhook:sub-1")).thenReturn("[]");
+        } else {
+            var error = new redis.clients.jedis.exceptions.JedisDataException(state.equals("wrongtype") ? "WRONGTYPE key" : "NOPERM key");
+            when(jedis.get("webhook:sub-1")).thenThrow(error);
+        }
+        if (state.equals("permission")) {
+            assertThatThrownBy(() -> repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()))
+                    .hasRootCauseMessage("NOPERM key");
+            return;
+        }
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(2L);
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isTrue();
+        verify(jedis).eval(anyString(), anyList(), argThat((List<String> args) -> args.get(2).equals(state)));
     }
 
     private static DispatcherEventTask disableTask() {
