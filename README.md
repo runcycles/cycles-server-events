@@ -173,7 +173,8 @@ resistance must enforce the same egress policy in a proxy or network firewall.
 
 The Redis client sets the connection name `cycles-server-events`; a
 least-privilege Redis ACL therefore needs `+client|setname` in addition to the
-commands and key patterns used by this worker.
+commands and key patterns used by this worker. Ready polling uses EVALSHA and falls back to
+EVAL when Redis has cleared its script cache. Allow both commands in the worker ACL.
 
 ### Generating the encryption key
 

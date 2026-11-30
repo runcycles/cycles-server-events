@@ -42,7 +42,8 @@ class DeliveryQueueRepositoryTest {
         var ingress = new ClaimedDelivery("del", "owner");
         repository.enqueueForSend(ingress, null);
         repository.enqueueForSend(ingress, "tenant");
-        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(List.of("del", "sub"), null, 1L, 1L);
+        when(jedis.evalsha(anyString(), anyList(), anyList())).thenReturn(List.of("del", "sub"), (Object) null);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
         var send = repository.claimReady();
         assertThat(send.stage()).isEqualTo(DeliveryQueueRepository.Stage.SEND);
         assertThat(send.processingKey()).isEqualTo("dispatch:sending");
@@ -51,6 +52,16 @@ class DeliveryQueueRepositoryTest {
         assertThat(repository.claimReady()).isNull();
         assertThat(repository.ack(send)).isTrue();
         assertThat(repository.recoverStaleSends(1000)).isOne();
+    }
+
+    @Test
+    void readyPollReloadsOnlyOnRedisScriptCacheMiss() {
+        when(jedis.evalsha(anyString(), anyList(), anyList()))
+                .thenThrow(new redis.clients.jedis.exceptions.JedisNoScriptException("NOSCRIPT"))
+                .thenThrow(new redis.clients.jedis.exceptions.JedisDataException("failed"));
+        assertThat(repository.claimReady()).isNull();
+        assertThatThrownBy(repository::claimReady).hasMessage("failed");
+        verify(jedis, times(1)).eval(anyString(), anyList(), anyList());
     }
 
     @Test

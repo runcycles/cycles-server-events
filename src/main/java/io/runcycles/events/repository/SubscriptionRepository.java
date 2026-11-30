@@ -164,7 +164,7 @@ public class SubscriptionRepository {
                 if (currentDelivery == null) {
                     return new TerminalFailureUpdate(false, false, false, 0, false, null);
                 }
-                if (!isTransitionableDelivery(currentDelivery)) {
+                if (!isTransitionableDelivery(currentDelivery, claim)) {
                     return new TerminalFailureUpdate(false, true, false, 0, false, null);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -235,7 +235,7 @@ public class SubscriptionRepository {
             }
             throw new CasExhaustedException(
                     "delivery or subscription changed too frequently to finalize failure");
-        } catch (CasExhaustedException e) {
+        } catch (CasExhaustedException | DeliveryQueueRepository.DeliveryTargetChangedException e) {
             throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically finalize webhook delivery failure: delivery_id={} subscription_id={} occurred_at={} default_disable_after={}",
@@ -271,7 +271,7 @@ public class SubscriptionRepository {
                 if (currentDelivery == null) {
                     return new DeliverySuccessUpdate(false, false, false);
                 }
-                if (!isTransitionableDelivery(currentDelivery)) {
+                if (!isTransitionableDelivery(currentDelivery, claim)) {
                     return new DeliverySuccessUpdate(false, true, false);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -303,7 +303,7 @@ public class SubscriptionRepository {
             }
             throw new CasExhaustedException(
                     "delivery or subscription changed too frequently to finalize success");
-        } catch (CasExhaustedException e) {
+        } catch (CasExhaustedException | DeliveryQueueRepository.DeliveryTargetChangedException e) {
             throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically finalize webhook delivery success: delivery_id={} subscription_id={} occurred_at={}",
@@ -340,7 +340,7 @@ public class SubscriptionRepository {
         return object;
     }
 
-    private boolean isTransitionableDelivery(String json) throws Exception {
+    private boolean isTransitionableDelivery(String json, ClaimedDelivery claim) throws Exception {
         JsonNode node = objectMapper.readTree(json);
         if (!node.isObject() || !node.path("status").isTextual()) {
             throw new IllegalStateException("webhook delivery must be an object with a valid status");
@@ -351,7 +351,12 @@ public class SubscriptionRepository {
         } catch (IllegalArgumentException invalidStatus) {
             throw new IllegalStateException("webhook delivery has an unknown status", invalidStatus);
         }
-        return status == DeliveryStatus.PENDING || status == DeliveryStatus.RETRYING;
+        if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
+        String expected = claim.commitTarget();
+        if (!expected.isEmpty() && !expected.equals(node.path("subscription_id").textValue())) {
+            throw new DeliveryQueueRepository.DeliveryTargetChangedException();
+        }
+        return true;
     }
 
     private static boolean validClaimFor(ClaimedDelivery claim, String deliveryId) {

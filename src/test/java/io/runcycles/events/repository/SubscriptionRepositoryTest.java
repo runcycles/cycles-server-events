@@ -200,6 +200,19 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
+    void terminalCommitRechecksTargetAfterAConcurrentDeliveryEdit() {
+        var row = successfulDelivery();
+        var claim = new ClaimedDelivery(row.getDeliveryId(), "owner", DeliveryQueueRepository.Stage.SEND, "sub-1");
+        when(jedis.get("delivery:" + row.getDeliveryId())).thenReturn(
+                "{\"status\":\"PENDING\",\"subscription_id\":\"sub-1\"}",
+                "{\"status\":\"PENDING\",\"subscription_id\":\"sub-2\"}");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(0L);
+        assertThatThrownBy(() -> repository.finalizeDeliverySuccess("sub-1", claim, row, Instant.now()))
+                .isInstanceOf(DeliveryQueueRepository.DeliveryTargetChangedException.class);
+        verify(jedis, times(1)).eval(anyString(), anyList(), anyList());
+    }
+
+    @Test
     void finalizeDeliveryFailureHandlesMissingDeliveryAndSubscription() {
         Delivery delivery = failedDelivery();
         when(jedis.get("delivery:del-1")).thenReturn(null);

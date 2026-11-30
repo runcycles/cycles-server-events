@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-11-30 — In-flight target changes and Redis send recovery
+
+A webhook response can arrive after the delivery’s subscription changes. The retry and terminal writes now compare the admitted target with the stored row. On a mismatch, the worker returns the delivery to ingress under its original claim token. Redis tests change the target inside the transport call for success, retry and permanent failure, and verify that the new row survives and enters its destination queue.
+
+A subscription with a missing legacy wait list retains its active owner while other tenants continue through ingress. Arrivals for the affected subscription queue behind the unavailable segment. Once repaired, stale recovery can reclaim the owner and wake the parked deliveries in order. Replaying a complete ready snapshot for a terminal delivery also discards its stale hint, and recovery removes unowned timestamps left by earlier workers.
+
+On an empty queue, two runs of 200 warmed sender polls each used 67,825 bytes of Redis input traffic, down from 2,259,625 bytes before script caching. After a Redis script-cache flush, the worker sent the script body once. A two-worker load run delivered all 320 measured webhooks on their first attempt, in tenant order. Healthy-tenant p95 was 13.8 ms in the fast trial and 11.4 ms in the trial with one receiver delaying responses by 500 ms.
+
 ## 2026-11-30 — Retry promotion, FIFO repair and target changes
 
 The retry scheduler records the handoff to ingress before removing the deadline. A replayed ready entry during that handoff cannot strand the retry. Recovery also recognizes a retained first attempt whose previous worker left an unowned send timestamp and restores the missing admission once.

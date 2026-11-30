@@ -94,6 +94,15 @@ public class DeliveryHandler {
 
     public TenantPosition handle(ClaimedDelivery claim) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
+        try {
+            return handleOwned(claim);
+        } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
+            queueRepository.requeueChangedTarget(claim);
+            return TenantPosition.CLAIM_RESOLVED;
+        }
+    }
+
+    private TenantPosition handleOwned(ClaimedDelivery claim) {
         String deliveryId = claim.deliveryId();
         Delivery delivery = deliveryRepository.findById(deliveryId);
         if (delivery == null) {
@@ -111,8 +120,7 @@ public class DeliveryHandler {
 
         if (claim.stage() == DeliveryQueueRepository.Stage.SEND
                 && !delivery.getSubscriptionId().equals(claim.subscriptionId())) {
-            queueRepository.requeueChangedTarget(claim);
-            return TenantPosition.CLAIM_RESOLVED;
+            throw new DeliveryQueueRepository.DeliveryTargetChangedException();
         }
 
         // Skip stale deliveries (e.g., after prolonged outage)

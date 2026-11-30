@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.runcycles.events.model.Delivery;
 import io.runcycles.events.model.DeliveryStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
+import io.runcycles.events.repository.DeliveryQueueRepository.DeliveryTargetChangedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
@@ -33,6 +34,9 @@ public class DeliveryRepository {
             local status = decoded['status']
             if status == 'SUCCESS' or status == 'FAILED' then return -3 end
             if status ~= 'PENDING' and status ~= 'RETRYING' then return -4 end
+            -- Both write forms pass the admitted send target as their last argument.
+            local target = ARGV[#ARGV]
+            if target ~= '' and decoded.subscription_id ~= target then return -6 end
             """;
 
     private static final String WRITE_DELIVERY_LUA = """
@@ -135,7 +139,8 @@ public class DeliveryRepository {
             String key = "delivery:" + delivery.getDeliveryId();
             Object updated = jedis.eval(UPDATE_OWNED_LUA,
                     java.util.List.of(key, claim.ownerKey()),
-                    java.util.List.of(json, claim.deliveryId(), claim.claimToken()));
+                    java.util.List.of(json, claim.deliveryId(), claim.claimToken(), claim.commitTarget()));
+            if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);
@@ -146,8 +151,8 @@ public class DeliveryRepository {
                 return false;
             }
             return true;
-        } catch (CorruptDeliveryRecordException corruptRecord) {
-            throw corruptRecord;
+        } catch (CorruptDeliveryRecordException | DeliveryTargetChangedException e) {
+            throw e;
         } catch (Exception e) {
             LOG.error("Failed to update owned webhook delivery: delivery_id={} event_id={} event_type={} subscription_id={} status={} attempts={} trace_id={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()),
@@ -200,12 +205,13 @@ public class DeliveryRepository {
                 updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA, keys, List.of(json,
                         claim.deliveryId(), claim.claimToken(), Long.toString(nextRetryAtMillis),
                         requestDispatched ? "sent" : "unsent", claim.stage().name(), expected,
-                        current == null ? "" : current, replacement));
+                        current == null ? "" : current, replacement, claim.commitTarget()));
                 if (!Long.valueOf(-5L).equals(updated)) break;
                 if (attempt == SubscriptionRepository.MAX_CAS_ATTEMPTS) {
                     throw new IllegalStateException("subscription changed too frequently to commit retry");
                 }
             }
+            if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);
@@ -216,8 +222,8 @@ public class DeliveryRepository {
                 return false;
             }
             return true;
-        } catch (CorruptDeliveryRecordException corruptRecord) {
-            throw corruptRecord;
+        } catch (CorruptDeliveryRecordException | DeliveryTargetChangedException e) {
+            throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically persist and schedule owned webhook retry: delivery_id={} event_id={} subscription_id={} next_retry_at_ms={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()),
