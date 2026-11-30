@@ -7,7 +7,7 @@ services:
       timeout: 2s
       retries: 20
   worker:
-    image: ${EVENTS_IMAGE:-ghcr.io/runcycles/cycles-server-events:0.1.25.28}
+    image: ${EVENTS_IMAGE:-ghcr.io/runcycles/cycles-server-events:0.1.25.29}
     environment:
       REDIS_HOST: redis
       WEBHOOK_SECRET_ALLOW_PLAINTEXT: "true"
