@@ -6,9 +6,11 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.runcycles.events.model.Delivery;
 import io.runcycles.events.model.DeliveryStatus;
 import io.runcycles.events.repository.DeliveryQueueRepository.ClaimedDelivery;
+import io.runcycles.events.repository.DeliveryQueueRepository.DeliveryTargetChangedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Repository;
@@ -16,11 +18,14 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.exceptions.JedisDataException;
 
+import java.time.Instant;
+import java.util.List;
+
 @Repository
 public class DeliveryRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(DeliveryRepository.class);
-    private static final String WRITE_OWNED_DELIVERY_LUA = """
+    private static final String CHECK_OWNED_DELIVERY_LUA = """
             if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return -1 end
             local current = redis.call('GET', KEYS[1])
             if not current then return -2 end
@@ -29,20 +34,36 @@ public class DeliveryRepository {
             local status = decoded['status']
             if status == 'SUCCESS' or status == 'FAILED' then return -3 end
             if status ~= 'PENDING' and status ~= 'RETRYING' then return -4 end
+            -- Both write forms pass the admitted send target as their last argument.
+            local target = ARGV[#ARGV]
+            if target ~= '' and decoded.subscription_id ~= target then return -6 end
+            """;
+
+    private static final String WRITE_DELIVERY_LUA = """
             redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')
             """;
 
-    private static final String UPDATE_OWNED_LUA = WRITE_OWNED_DELIVERY_LUA + "return 1";
+    private static final String UPDATE_OWNED_LUA = CHECK_OWNED_DELIVERY_LUA + WRITE_DELIVERY_LUA + "return 1";
 
     private static final String UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA =
-            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + WRITE_OWNED_DELIVERY_LUA + """
-            redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
-            if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
+            DeliveryQueueRepository.FINISH_SEND_LUA + DeliveryQueueRepository.ADVANCE_TENANT_HEAD_LUA + CHECK_OWNED_DELIVERY_LUA + """
+            if ARGV[6] == 'SEND' and not redis.call('LPOS', KEYS[6], ARGV[2]) then error('Owned send is missing from the in-flight list') end
+            if ARGV[7] == 'present' and redis.call('GET', KEYS[11]) ~= ARGV[8] then return -5 end
+            if ARGV[7] == 'absent' and redis.call('EXISTS', KEYS[11]) == 1 then return -5 end
+            local lane, successor = prepare_finish(ARGV[6], KEYS[8], KEYS[9], ARGV[2], KEYS[10])
+            redis.call('ZSCORE', KEYS[3], ARGV[2])
             if ARGV[6] == 'SEND' then
+              redis.call('ZSCORE', KEYS[7], ARGV[2])
+            end
+            if ARGV[5] == 'sent' then advance_head(KEYS[4], KEYS[5], ARGV[2]) end
+            """ + WRITE_DELIVERY_LUA + """
+            if ARGV[7] == 'present' then redis.call('SET', KEYS[11], ARGV[9], 'KEEPTTL') end
+            redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
+            if ARGV[6] == 'SEND' then
+              finish_send(lane, successor, KEYS[8], KEYS[9], ARGV[2], KEYS[10], ARGV[5] == 'unsent')
               redis.call('LREM', KEYS[6], 1, ARGV[2])
               redis.call('ZREM', KEYS[7], ARGV[2])
               redis.call('HDEL', KEYS[2], ARGV[2])
-              finish_send(KEYS[8], KEYS[9], ARGV[2])
             end
             return 1
             """;
@@ -118,7 +139,8 @@ public class DeliveryRepository {
             String key = "delivery:" + delivery.getDeliveryId();
             Object updated = jedis.eval(UPDATE_OWNED_LUA,
                     java.util.List.of(key, claim.ownerKey()),
-                    java.util.List.of(json, claim.deliveryId(), claim.claimToken()));
+                    java.util.List.of(json, claim.deliveryId(), claim.claimToken(), claim.commitTarget()));
+            if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);
@@ -129,8 +151,8 @@ public class DeliveryRepository {
                 return false;
             }
             return true;
-        } catch (CorruptDeliveryRecordException corruptRecord) {
-            throw corruptRecord;
+        } catch (CorruptDeliveryRecordException | DeliveryTargetChangedException e) {
+            throw e;
         } catch (Exception e) {
             LOG.error("Failed to update owned webhook delivery: delivery_id={} event_id={} event_type={} subscription_id={} status={} attempts={} trace_id={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()),
@@ -159,14 +181,37 @@ public class DeliveryRepository {
         }
         try (Jedis jedis = jedisPool.getResource()) {
             String json = objectMapper.writeValueAsString(delivery);
-            Object updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA,
-                    java.util.List.of("delivery:" + delivery.getDeliveryId(),
-                            claim.ownerKey(),
-                            DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
-                            DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
-                            DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY),
-                    java.util.List.of(json, claim.deliveryId(), claim.claimToken(),
-                            Long.toString(nextRetryAtMillis), requestDispatched ? "sent" : "unsent", claim.stage().name()));
+            boolean recordDispatch = requestDispatched && delivery.getSubscriptionId() != null;
+            String deliveryKey = "delivery:" + delivery.getDeliveryId();
+            String subscriptionKey = recordDispatch ? "webhook:" + delivery.getSubscriptionId() : deliveryKey;
+            List<String> keys = List.of(deliveryKey, claim.ownerKey(),
+                    DeliveryQueueRepository.RETRY_KEY, DeliveryQueueRepository.TENANT_MEMBERS_KEY,
+                    DeliveryQueueRepository.PENDING_KEY, claim.processingKey(), claim.timeKey(),
+                    DeliveryQueueRepository.SEND_MEMBERS, DeliveryQueueRepository.READY_KEY,
+                    DeliveryQueueRepository.SEND_SUBSCRIPTIONS, subscriptionKey);
+            Instant dispatchedAt = Instant.now();
+            Object updated;
+            for (int attempt = 1; ; attempt++) {
+                String current = recordDispatch ? jedis.get(subscriptionKey) : null;
+                String replacement = "";
+                if (current != null) {
+                    if (!(objectMapper.readTree(current) instanceof ObjectNode subscription)) {
+                        throw new IllegalStateException("webhook subscription must be a JSON object");
+                    }
+                    SubscriptionRepository.putLatestTimestamp(objectMapper, subscription, "last_triggered_at", dispatchedAt);
+                    replacement = objectMapper.writeValueAsString(subscription);
+                }
+                String expected = !recordDispatch ? "skip" : current == null ? "absent" : "present";
+                updated = jedis.eval(UPDATE_OWNED_AND_SCHEDULE_RETRY_LUA, keys, List.of(json,
+                        claim.deliveryId(), claim.claimToken(), Long.toString(nextRetryAtMillis),
+                        requestDispatched ? "sent" : "unsent", claim.stage().name(), expected,
+                        current == null ? "" : current, replacement, claim.commitTarget()));
+                if (!Long.valueOf(-5L).equals(updated)) break;
+                if (attempt == SubscriptionRepository.MAX_CAS_ATTEMPTS) {
+                    throw new IllegalStateException("subscription changed too frequently to commit retry");
+                }
+            }
+            if (Long.valueOf(-6L).equals(updated)) throw new DeliveryTargetChangedException();
             if (Long.valueOf(-4L).equals(updated)) {
                 throw new CorruptDeliveryRecordException(delivery.getDeliveryId(),
                         "stored delivery status is invalid", null);
@@ -177,8 +222,8 @@ public class DeliveryRepository {
                 return false;
             }
             return true;
-        } catch (CorruptDeliveryRecordException corruptRecord) {
-            throw corruptRecord;
+        } catch (CorruptDeliveryRecordException | DeliveryTargetChangedException e) {
+            throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically persist and schedule owned webhook retry: delivery_id={} event_id={} subscription_id={} next_retry_at_ms={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()),

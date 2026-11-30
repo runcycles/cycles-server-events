@@ -71,7 +71,7 @@ class RecoveredDeliveryBoundaryTest {
     @Test
     void recoveredSenderChecksOwnershipBeforeSending() {
         when(queueRepository.recoverStaleSends(anyLong())).thenReturn(1L);
-        var claim = new ClaimedDelivery("del-1", "claim-1", DeliveryQueueRepository.Stage.SEND);
+        var claim = new ClaimedDelivery("del-1", "claim-1", DeliveryQueueRepository.Stage.SEND, "sub-1");
         when(queueRepository.claimReady()).thenReturn(claim);
         when(queueRepository.ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE)).thenReturn(true);
         when(deliveryRepository.updateOwned(any(Delivery.class),
@@ -125,7 +125,7 @@ class RecoveredDeliveryBoundaryTest {
         verify(queueRepository).ack(claim, DeliveryQueueRepository.TenantPosition.RELEASE);
         // Never contacts endpoint health machinery.
         verify(subscriptionRepository, never()).finalizeDeliveryFailure(
-                anyString(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any());
+                anyString(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
         assertThat(counter(CyclesMetrics.DELIVERY_BOUNDARY_SKIPPED,
                 "tenant", "t-1", "event_type", "api_key.revoked", "category", "api_key"))
                 .isEqualTo(1.0);

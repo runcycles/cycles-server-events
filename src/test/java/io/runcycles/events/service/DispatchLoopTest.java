@@ -53,6 +53,41 @@ class DispatchLoopTest {
     }
 
     @Test
+    void transientRoutingFailureReturnsTheOldestClaimBeforeBackingOff() {
+        var first = new ClaimedDelivery("first", "owner-1");
+        var retry = new ClaimedDelivery("first", "owner-2");
+        when(queueRepository.claimNext(5)).thenReturn(first, retry);
+        when(deliveryHandler.routingTenant(first)).thenThrow(new IllegalStateException("read unavailable"));
+        when(deliveryHandler.routingTenant(retry)).thenReturn("tenant");
+        when(queueRepository.enqueueForSend(retry, "tenant")).thenReturn(true);
+
+        assertThat(dispatchLoop.processNext()).isFalse();
+        var ordered = inOrder(queueRepository);
+        ordered.verify(queueRepository).returnAdmissionToFront(first);
+        ordered.verify(queueRepository).releaseOrderingLock(anyString());
+        assertThat(dispatchLoop.processNext()).isFalse();
+        verify(queueRepository).claimNext(5);
+        nanoTime.addAndGet(500_000_000L);
+        assertThat(dispatchLoop.processNext()).isTrue();
+    }
+
+    @Test
+    void unavailableRedisDuringAdmissionReturnStillReleasesTheLeaseAndBacksOff() {
+        var claim = new ClaimedDelivery("first", "owner");
+        when(queueRepository.claimNext(5)).thenReturn(claim);
+        var readFailure = new IllegalStateException("read");
+        when(deliveryHandler.routingTenant(claim)).thenThrow(readFailure);
+        var requeueFailure = new IllegalStateException("requeue");
+        when(queueRepository.returnAdmissionToFront(claim)).thenThrow(requeueFailure);
+
+        assertThat(dispatchLoop.processNext()).isFalse();
+        assertThat(readFailure.getSuppressed()).containsExactly(requeueFailure);
+        verify(queueRepository).releaseOrderingLock(anyString());
+        assertThat(dispatchLoop.processNext()).isFalse();
+        verify(queueRepository).claimNext(5);
+    }
+
+    @Test
     void corruptIngressIsQuarantinedBeforeDispatch() {
         var claim = new ClaimedDelivery("bad", "owner");
         when(queueRepository.claimNext(5)).thenReturn(claim);

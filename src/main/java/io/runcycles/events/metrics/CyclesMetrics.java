@@ -50,8 +50,8 @@ public class CyclesMetrics {
     /**
      * Delivery dropped by the last-mile webhook ownership boundary
      * (governance WEBHOOK SUBSCRIPTION INVARIANT 2, issue #209): a
-     * concrete-tenant-owned subscription was about to receive an admin-only
-     * (or unclassifiable) event and the send was skipped as terminal. Parallels
+     * concrete subscription received an ineligible event type, category, or tenant.
+     * The worker records a terminal skip. Parallels
      * cycles-server-admin's {@code cycles_admin_webhook_dispatched_total{result="boundary_skipped"}}.
      */
     public static final String DELIVERY_BOUNDARY_SKIPPED = "cycles.webhook.delivery.boundary_skipped";
@@ -141,9 +141,7 @@ public class CyclesMetrics {
 
     /**
      * Record a delivery dropped by the last-mile ownership boundary (#209).
-     * {@code event_type}/{@code category} tags carry the admin-only selector
-     * that was blocked so operators can see WHICH events were withheld from a
-     * tenant endpoint.
+     * {@code event_type}/{@code category} tags identify the event withheld from the tenant endpoint.
      */
     public void recordDeliveryBoundarySkipped(String tenant, String eventType, String category) {
         registry.counter(DELIVERY_BOUNDARY_SKIPPED,

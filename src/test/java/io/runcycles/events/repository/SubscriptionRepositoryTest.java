@@ -200,6 +200,19 @@ class SubscriptionRepositoryTest {
     }
 
     @Test
+    void terminalCommitRechecksTargetAfterAConcurrentDeliveryEdit() {
+        var row = successfulDelivery();
+        var claim = new ClaimedDelivery(row.getDeliveryId(), "owner", DeliveryQueueRepository.Stage.SEND, "sub-1");
+        when(jedis.get("delivery:" + row.getDeliveryId())).thenReturn(
+                "{\"status\":\"PENDING\",\"subscription_id\":\"sub-1\"}",
+                "{\"status\":\"PENDING\",\"subscription_id\":\"sub-2\"}");
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(0L);
+        assertThatThrownBy(() -> repository.finalizeDeliverySuccess("sub-1", claim, row, Instant.now()))
+                .isInstanceOf(DeliveryQueueRepository.DeliveryTargetChangedException.class);
+        verify(jedis, times(1)).eval(anyString(), anyList(), anyList());
+    }
+
+    @Test
     void finalizeDeliveryFailureHandlesMissingDeliveryAndSubscription() {
         Delivery delivery = failedDelivery();
         when(jedis.get("delivery:del-1")).thenReturn(null);
@@ -238,6 +251,23 @@ class SubscriptionRepositoryTest {
         assertThat(result.consecutiveFailures()).isEqualTo(11);
         assertThat(result.disabledNow()).isTrue();
         assertThat(result.previousStatus()).isEqualTo(WebhookStatus.ACTIVE);
+    }
+
+    @Test
+    void serializedFailureAdvancesTheStreakEvenWithAnEqualTimestamp() {
+        var failed = failedDelivery();
+        var at = Instant.parse("2026-07-15T12:00:00Z");
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
+        when(jedis.get("webhook:sub-1")).thenReturn("""
+                {"status":"ACTIVE","last_success_at":"2026-07-15T12:00:00Z",
+                 "consecutive_failures":1,"disable_after_failures":1}
+                """);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(2L);
+        var result = repository.finalizeDeliveryFailure("sub-1", claimFor(failed), failed, at, 1,
+                disableTask(), deliveryFailedTask());
+        assertThat(result.applied()).isTrue();
+        assertThat(result.consecutiveFailures()).isEqualTo(2);
+        assertThat(result.disabledNow()).isTrue();
     }
 
     @Test
@@ -371,7 +401,7 @@ class SubscriptionRepositoryTest {
         String currentDelivery = "{\"delivery_id\":\"del-1\",\"status\":\"PENDING\"}";
         String currentSubscription = """
                 {"subscription_id":"sub-1","status":"ACTIVE","consecutive_failures":4,
-                 "name":"preserved","last_failure_at":"2026-07-14T00:00:00Z"}
+                 "name":"preserved","last_triggered_at":null,"last_success_at":"invalid","last_failure_at":"2026-07-14T00:00:00Z"}
                 """.strip();
         when(jedis.get("delivery:del-1")).thenReturn(currentDelivery);
         when(jedis.get("webhook:sub-1")).thenReturn(currentSubscription);
@@ -394,6 +424,44 @@ class SubscriptionRepositoryTest {
         assertThat(updated.path("last_success_at").asText()).isEqualTo(now.toString());
         assertThat(updated.path("last_failure_at").asText()).isEqualTo("2026-07-14T00:00:00Z");
         assertThat(updated.path("name").asText()).isEqualTo("preserved");
+    }
+
+    @Test
+    void successRetriesAgainstTheLatestSubscriptionTimestamps() throws Exception {
+        var success = successfulDelivery();
+        Instant occurredAt = Instant.parse("2026-07-15T12:00:00Z");
+        String newer = "2026-07-15T08:00:00.001-04:00";
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
+        when(jedis.get("webhook:sub-1")).thenReturn("{}", """
+                {"last_triggered_at":"%s","last_success_at":"2026-07-15T11:59:59Z"}
+                """.formatted(newer));
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(0L, 1L);
+
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, occurredAt)
+                .applied()).isTrue();
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<String>> args = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(jedis, times(2)).eval(anyString(), anyList(), args.capture());
+        JsonNode committed = objectMapper.readTree(args.getValue().get(4));
+        assertThat(committed.path("last_triggered_at").textValue()).isEqualTo(newer);
+        assertThat(committed.path("last_success_at").textValue()).isEqualTo(occurredAt.toString());
+    }
+
+    @Test
+    void serializedSuccessResetsALegacyStreakEvenWithAnEarlierTimestamp() throws Exception {
+        var success = successfulDelivery();
+        when(jedis.get("delivery:del-1")).thenReturn("{\"status\":\"PENDING\"}");
+        when(jedis.get("webhook:sub-1")).thenReturn("""
+                {"last_failure_at":"2026-07-15T12:00:01Z","consecutive_failures":3}
+                """);
+        when(jedis.eval(anyString(), anyList(), anyList())).thenReturn(1L);
+        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success,
+                Instant.parse("2026-07-15T12:00:00Z")).applied()).isTrue();
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<String>> args = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(jedis).eval(anyString(), anyList(), args.capture());
+        assertThat(objectMapper.readTree(args.getValue().get(4)).path("consecutive_failures").intValue()).isZero();
     }
 
     @Test

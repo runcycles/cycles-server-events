@@ -94,6 +94,15 @@ public class DeliveryHandler {
 
     public TenantPosition handle(ClaimedDelivery claim) {
         java.util.Objects.requireNonNull(claim, "delivery claim is required");
+        try {
+            return handleOwned(claim);
+        } catch (DeliveryQueueRepository.DeliveryTargetChangedException changed) {
+            queueRepository.requeueChangedTarget(claim);
+            return TenantPosition.CLAIM_RESOLVED;
+        }
+    }
+
+    private TenantPosition handleOwned(ClaimedDelivery claim) {
         String deliveryId = claim.deliveryId();
         Delivery delivery = deliveryRepository.findById(deliveryId);
         if (delivery == null) {
@@ -107,6 +116,11 @@ public class DeliveryHandler {
                     safe(deliveryId), status, safe(delivery.getEventId()), safe(delivery.getSubscriptionId()),
                     safe(delivery.getTraceId()));
             return TenantPosition.RELEASE;
+        }
+
+        if (claim.stage() == DeliveryQueueRepository.Stage.SEND
+                && !delivery.getSubscriptionId().equals(claim.subscriptionId())) {
+            throw new DeliveryQueueRepository.DeliveryTargetChangedException();
         }
 
         // Skip stale deliveries (e.g., after prolonged outage)
@@ -179,31 +193,15 @@ public class DeliveryHandler {
             return TenantPosition.RELEASE;
         }
 
-        // Last-mile webhook ownership boundary (governance WEBHOOK SUBSCRIPTION
-        // INVARIANT 2; issue runcycles/cycles-server-admin#209). The admin plane
-        // blocks admin-only events onto concrete-tenant subscriptions at
-        // subscription-write and at ENQUEUE, but the actual HTTP send, retries,
-        // and recovered-processing redeliveries all happen HERE and never re-pass
-        // the enqueue gate. Re-evaluate the boundary against the CURRENT event +
-        // subscription immediately before the send so it also covers deliveries
-        // queued BEFORE this version deployed. A concrete-tenant-owned
-        // subscription (owner present and != "__system__") receiving an admin-only
-        // or unclassifiable event (fail-closed: type OR category admin-only, or
-        // neither classifiable) is a confidentiality leak — DROP as terminal
-        // (distinct boundary-skipped reason, NOT a retryable failure: the event is
-        // policy-ineligible for this endpoint and re-sending will never make it
-        // eligible). Per-event: a mixed subscription still receives its
-        // tenant-accessible events; only the admin-only ones are skipped.
-        // Classify on the RELOADED Event (authoritative), never the possibly
-        // stale Delivery.event_type snapshot — the boundary decision AND its
-        // reported signal use event.getEventType()/getCategory().
-        if (WebhookOwnershipBoundary.isBlocked(event.getEventType(), event.getCategory(), sub.getTenantId())) {
-            LOG.warn("Webhook delivery blocked by ownership boundary (#209): delivery_id={} event_id={} event_type={} category={} subscription_id={} tenant_id={} trace_id={} — a concrete-tenant subscription cannot receive admin-only or unclassifiable events",
+        // Recheck the current event and subscription on every attempt, including recovered sends.
+        if (WebhookOwnershipBoundary.isBlocked(event.getEventType(), event.getCategory(),
+                event.getTenantId(), sub.getTenantId())) {
+            LOG.warn("Webhook delivery blocked by ownership boundary: delivery_id={} event_id={} event_type={} category={} subscription_id={} event_tenant_id={} subscription_tenant_id={} trace_id={}",
                     safe(delivery.getDeliveryId()), safe(delivery.getEventId()), safe(event.getEventType()),
-                    safe(event.getCategory()), safe(sub.getSubscriptionId()), safe(sub.getTenantId()),
-                    safe(effectiveTraceId(delivery, event)));
-            markFailed(claim, delivery, "Delivery blocked by webhook ownership boundary (#209): "
-                            + "concrete-tenant subscription cannot receive admin-only event",
+                    safe(event.getCategory()), safe(sub.getSubscriptionId()), safe(event.getTenantId()),
+                    safe(sub.getTenantId()), safe(effectiveTraceId(delivery, event)));
+            markFailed(claim, delivery, "Delivery blocked by webhook ownership boundary: "
+                            + "event is ineligible for the subscription owner",
                     () -> metrics.recordDeliveryBoundarySkipped(sub.getTenantId(),
                             event.getEventType(), event.getCategory()));
             return TenantPosition.RELEASE;
@@ -343,7 +341,7 @@ public class DeliveryHandler {
             try {
                 update = subscriptionRepository.finalizeDeliveryFailure(
                         sub.getSubscriptionId(), claim, delivery, failedAt, defaultDisableAfter,
-                        disableTask, failureTask);
+                        disableTask, failureTask, result.wasDispatched());
             } catch (RuntimeException transactionFailure) {
                 // The Redis transaction did not commit; keep the in-memory object
                 // aligned with the still-recoverable persisted state.
@@ -400,7 +398,7 @@ public class DeliveryHandler {
                 delivery.getNextRetryAt(), result.getLatencyMs(), safe(delivery.getTraceId()), safe(reason));
         // The retry transaction releases dispatched attempts. An unsent head
         // must retain its position when we remove the processing claim.
-        return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.RETRY_COMMITTED : TenantPosition.RETAIN;
+        return claim.stage() == DeliveryQueueRepository.Stage.SEND ? TenantPosition.CLAIM_RESOLVED : TenantPosition.RETAIN;
     }
 
     private void markFailed(ClaimedDelivery claim, Delivery delivery, String errorMessage,

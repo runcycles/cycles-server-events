@@ -173,7 +173,8 @@ resistance must enforce the same egress policy in a proxy or network firewall.
 
 The Redis client sets the connection name `cycles-server-events`; a
 least-privilege Redis ACL therefore needs `+client|setname` in addition to the
-commands and key patterns used by this worker.
+commands and key patterns used by this worker. Ready polling uses EVALSHA and falls back to
+EVAL when Redis has cleared its script cache. Allow both commands in the worker ACL.
 
 ### Generating the encryption key
 
@@ -279,8 +280,19 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatch:processing:claim_owner` | HASH | Events claim Lua | Events ack/recovery Lua | Per-delivery claim generation; a stale worker cannot ack a successor's claim |
 | `dispatch:recovery:staged` | ZSET | Events recovery | Events recovery and ordering lock | Stale IDs awaiting ordered restoration by recorded claim time |
 | `dispatch:send:tenant:{tenantId}` / `dispatch:send:members` | LIST / HASH | Events admission | Events senders | Ordered send backlog and delivery-to-queue membership |
+| `dispatch:send:lanes` | HASH | Events admission and senders | Events admission and senders | Identifies tenant send lists that still contain work during repair |
+| `dispatch:send:overflow:{fifoKey}` | LIST | Events admission | Events senders | New arrivals behind a tenant or subscription list awaiting restoration |
+| `dispatch:send:readmitting` | SET | Events retry scheduler and senders | Events admission | Deliveries returned to ingress that may still have a replayed ready entry |
+| `dispatch:send:order:subscription:{subId}` | LIST | Events admission | Events senders | Delivery IDs in producer order, including tenant followers and deferred first attempts |
+| `dispatch:send:resume:{deliveryId}` | LIST | Events admission | Events senders | Send lane for a resumed delivery that already holds its place in the ordering queues |
+| `dispatch:send:ready:legacy-remaining` | STRING | Events admission, completion and recovery | Events senders | Number of inherited ready entries still to consume. Remains zero after migration |
 | `dispatch:send:ready` | LIST | Events admission, completion and recovery | Events senders | One eligible head per ready tenant |
+| `dispatch:send:ready:members` | SET | Events admission, completion and recovery | Events senders | Index of ready heads for duplicate suppression during recovery |
 | `dispatch:sending` / `dispatch:sending:claim_owner` / `dispatch:sending:claimed_at` | LIST / HASH / ZSET | Events senders | Events completion and recovery | Active sends, fenced ownership and recovery deadlines |
+| `dispatch:sending:subscriptions` | HASH | Events senders | Events completion and recovery | Maps each subscription to its reserved tenant head and each reserved or waiting head to its subscription |
+| `dispatch:sending:subscriptions:in-use` | STRING | Events workers | Events workers | Exists while the reservation hash is in use so workers can detect its removal during repair |
+| `dispatch:send:wait:subscription:{subId}` | LIST | Events admission and senders | Events completion | Eligible heads waiting on an existing reservation during migration or a target repair |
+| `dispatch:ordering:admission-retry` | STRING | Events admission | Events admission | ID granted a fast retry, with a TTL equal to the processing recovery window |
 | `dispatch:ordering:members` | HASH | Events dispatch | Events dispatch | Maps each waiting delivery to its tenant queue |
 | `dispatch:ordering:tenant:{tenantId}` | LIST | Events dispatch | Events dispatch | Oldest delivery waiting for its first dispatch, followed by parked same-tenant deliveries |
 | `dispatch:retry` | ZSET | Events (ZADD) | Events (ZRANGEBYSCORE) | Retry queue (score = timestamp) |
@@ -301,11 +313,11 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 
 ### Concurrent safety
 
-Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Completing a head wakes its successor behind other ready tenants. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
+Admission routes deliveries into per-tenant send queues in producer order. Each tenant has one eligible head across replicas. Admission also records every new delivery in its subscription FIFO. A delivery can send once it heads both queues. This preserves the chronological order of system-subscription replays across tenants, including when the first attempt is deferred. If a stored delivery changes target, it reenters admission behind work already queued for its tenant and new subscription. Each committed success resets the consecutive failure count, and each terminal failure increments it. A dispatched attempt that schedules a retry updates `last_triggered_at` in the retry transaction. The reporting timestamps retain their latest observed values even when replica clocks disagree. A final 2xx status acknowledges delivery immediately, even if the receiver continues streaming its response body.
 
 Later first attempts for a tenant wait while its oldest delivery is missing a signing secret or fails before the HTTP client begins sending the request. Other tenants can proceed. Once the client starts sending the body, a lost reply schedules a retry and releases the tenant in the same Redis transaction. A final HTTP status also establishes dispatch. Awakened followers join behind already pending work. A receiver can receive a POST more than once and should deduplicate by event ID.
 
-Every state write, retry enqueue and acknowledgement checks the processing owner token. If a worker loses a claim before identifying its tenant, new dispatch waits for stale recovery. Recovery stages outstanding IDs by claim time and restores them ahead of newer pending work. Startup validates that `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` exceeds both the ordering lease and the worst-case claim/send duration. See the upgrade procedure in [Operations](OPERATIONS.md#upgrading-dispatch-workers).
+Every state write, retry enqueue and acknowledgement checks the processing owner token. If tenant lookup or handoff fails, the fleet returns the owned claim to the front of pending for one fast retry. A repeated failure within the recovery window, a worker crash, or a failed return leaves the claim for stale recovery. Recovery stages outstanding IDs by claim time and restores them ahead of newer pending work. Startup validates that `DISPATCH_PROCESSING_RECOVERY_IDLE_MS` exceeds both the ordering lease and the worst-case claim/send duration. See the upgrade procedure in [Operations](OPERATIONS.md#upgrading-dispatch-workers).
 
 Final retry exhaustion uses one Redis transaction to persist the failed delivery, increment/disable the subscription, and stage both required dispatcher meta-events. A background publisher uses deterministic event IDs and per-task leases, so a crash or Redis error can replay safely without losing or multiplying the logical event. Meta-events are persisted for observation but are not recursively fanned out as webhook deliveries.
 

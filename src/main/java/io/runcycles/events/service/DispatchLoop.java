@@ -96,6 +96,13 @@ public class DispatchLoop {
                         return queueRepository.enqueueForSend(claim, deliveryHandler.routingTenant(claim));
                     } catch (CorruptDeliveryRecordException | CorruptEventRecordException corrupt) {
                         quarantine(claim, corrupt);
+                    } catch (RuntimeException unavailable) {
+                        try {
+                            queueRepository.returnAdmissionToFront(claim);
+                        } catch (RuntimeException requeueFailure) {
+                            unavailable.addSuppressed(requeueFailure);
+                        }
+                        throw unavailable;
                     }
                 }
             } finally {
@@ -130,7 +137,7 @@ public class DispatchLoop {
             queueRepository.deferOwned(claim);
             throw failed;
         }
-        if (position != TenantPosition.RETRY_COMMITTED && !queueRepository.ack(claim, position)) {
+        if (position != TenantPosition.CLAIM_RESOLVED && !queueRepository.ack(claim, position)) {
             LOG.warn("Webhook delivery ack rejected because ownership changed or the processing entry disappeared: delivery_id={} claim_token={}",
                     safe(claim.deliveryId()), safe(claim.claimToken()));
         }
@@ -143,7 +150,7 @@ public class DispatchLoop {
             LOG.error("Corrupt webhook delivery quarantined: delivery_id={} failed_queue={} reason={}",
                     safe(claim.deliveryId()), DeliveryQueueRepository.FAILED_KEY, safe(corrupt.getMessage()));
         } else {
-            LOG.warn("Webhook delivery quarantine skipped after claim loss: delivery_id={} claim_token={}",
+            LOG.warn("Webhook delivery quarantine left to the responsible send or current claim owner: delivery_id={} claim_token={}",
                     safe(claim.deliveryId()), safe(claim.claimToken()));
         }
     }

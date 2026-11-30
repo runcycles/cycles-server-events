@@ -1,5 +1,77 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## Upgrade compatibility and admission recovery
+
+Inherited send-lane heads bind to their stored subscription as their tenant FIFO advances. A timed pre-HTTP deferral retains the inherited head and its subscription reservation. A retry that already leads the older tenant ordering queue resumes in its own send lane. The rollback procedure clears the ready migration counter after the stopped fleet has drained.
+
+Redis regressions cover inherited followers, pre-HTTP retries with a parked successor, rollback and re-upgrade, repeated admission failure, and a missing admission-list entry with an outstanding retry. Admission grants one fast retry across replicas before stale recovery takes over. An acknowledgement for a missing admission-list entry clears the matching generation’s owner and timestamp.
+
+The governance YAML requires a string tenant_id on Event and assigns system events to __system__. Its webhook scoping rules limit concrete subscriptions to their tenant. The send-time ownership check rejects mismatches before HTTP.
+
+## 2026-11-30 — In-flight target changes and Redis send recovery
+
+A webhook response can arrive after the delivery’s subscription changes. The retry and terminal writes now compare the admitted target with the stored row. On a mismatch, the worker returns the delivery to ingress under its original claim token. Redis tests change the target inside the transport call for success, retry and permanent failure, and verify that the new row survives and enters its destination queue.
+
+A subscription with a missing legacy wait list retains its active owner while other tenants continue through ingress. Arrivals for the affected subscription queue behind the unavailable segment. Once repaired, stale recovery can reclaim the owner and wake the parked deliveries in order. Replaying a complete ready snapshot for a terminal delivery also discards its stale hint, and recovery removes unowned timestamps left by earlier workers.
+
+On an empty queue, two runs of 200 warmed sender polls each used 67,825 bytes of Redis input traffic, down from 2,259,625 bytes before script caching. After a Redis script-cache flush, the worker sent the script body once. A two-worker load run delivered all 320 measured webhooks on their first attempt, in tenant order. Healthy-tenant p95 was 13.8 ms in the fast trial and 11.4 ms in the trial with one receiver delaying responses by 500 ms.
+
+## 2026-11-30 — Retry promotion, FIFO repair and target changes
+
+The retry scheduler records the handoff to ingress before removing the deadline. A replayed ready entry during that handoff cannot strand the retry. Recovery also recognizes a retained first attempt whose previous worker left an unowned send timestamp and restores the missing admission once.
+
+Tenant and subscription queues stage arrivals in the documented Redis send namespace during repair. Duplicate admission preserves the existing tenant position. On repair, the original list drains before its overflow segment. A changed target goes through ingress again, behind previously admitted work for both its tenant and its new subscription.
+
+Redis regression tests exercise a worker restricted to the documented key patterns, missing and mistyped tenant queues, old overflow segments, ready replay during retry promotion, and target changes before and after claiming.
+
+Standalone verification passed all 580 tests. The Docker-backed profile passed all 652 tests with 97.80% line coverage and 96.13% branch coverage. A randomized Redis run completed 720 deliveries across 12 tenants and nine subscriptions, including 103 target changes and 144 deferrals, with tenant and subscription order checked at every dispatch. At 20 deliveries/s on two workers, all 320 measured webhooks succeeded on the first attempt and arrived once in tenant order. Healthy-tenant p95 was 11.8 ms with fast receivers and 13.2 ms with one receiver delaying responses by 500 ms.
+
+## 2026-11-29 — Dispatch during queue repair
+
+A corrupt delivery whose handoff stopped before publication can be quarantined by the admission worker. Published deliveries and followers keep their place and are quarantined by their send worker. A missing or mistyped subscription FIFO parks only the affected work. New arrivals for that subscription append to a second Redis list. Once the restored list drains, Redis renames the second list into place, preserving admission order without scanning either list.
+
+Send claims carry the reserved subscription ID. If the handler reads a different subscription from the delivery, it returns the claim to the queue for a fresh reservation before transport. Duplicate admissions, replayed ready entries and stale admission recovery preserve the deadline of a scheduled retry. Terminal DNS failures still count toward subscription health and emit the failure event. Only a dispatched request advances `last_triggered_at`.
+
+Standalone Maven verification passed all 580 tests. The Docker-backed profile passed all 645 tests with 97.80% line coverage and 96.13% branch coverage. In a two-worker run at 20 deliveries/s across 16 tenants, all 320 measured requests arrived once, in tenant order, and succeeded on the first attempt. Healthy-tenant p95 from enqueue to receipt was 11.6 ms with fast receivers and 10.9 ms with one receiver delaying responses by 500 ms.
+
+## 2026-11-29 — Cross-tenant replay order and retry accounting
+
+Admission records each delivery in subscription order before tenant scheduling. A deferred first attempt retains its position and resumes without waiting behind its own successors. A Redis-backed HTTP test replays five events for three tenants to one system subscription, defers the first send until its signing secret is available, and verifies receiver order. An additional local Redis run completed 700 deliveries across 20 tenants and 13 subscriptions in order for each tenant and subscription.
+
+Retry and deferral verify in-flight list membership before clearing ownership. During upgrade, workers count inherited ready entries once and keep unresolved entries recoverable until tenant membership is restored. A dispatched retry updates the subscription’s last dispatch timestamp atomically with the retry record and schedule. The transaction preserves later timestamps, concurrent subscription edits and the existing TTL.
+
+Standalone verification passed 578 tests. The Docker-backed profile passed all 637 tests with 97.79% line coverage and 96.19% branch coverage. Recovering 1,000 stale sends with 50,000 ready entries took 39.3 and 36.9 ms in two local Redis runs.
+
+## 2026-11-29 — Ready replay and stale-send recovery
+
+Duplicate admission and ready-list replay preserve an outstanding send owner during Redis repair. Before issuing a new claim, senders check that the delivery still heads its tenant queue. A replay after completion cannot reserve the subscription again. An independent marker distinguishes a temporarily missing reservation hash from an idle dispatcher, including when the last active delivery row has expired.
+
+Stale recovery uses a set to check ready membership. In two local Redis 7 runs with 50,000 ready entries, recovering 1,000 stale sends took 34.8 and 34.9 ms, down from 1.48 seconds before this change. Both runs verified the final queue and index sizes and that a second recovery added zero entries.
+
+Standalone verification passed 577 tests. The Docker-backed suite passed all 631 tests with 97.86% line coverage and 96.28% branch coverage.
+
+## 2026-11-29 — Subscription failure counts, recovery and fairness
+
+The failure count follows the order in which sends to a subscription commit. A regression test interleaves successes and failures from replicas with skewed clocks and verifies both the disable threshold and the reported timestamps. Each timestamp retains its latest observed value.
+
+Send recovery keeps stale claims while tenant membership is under repair. A full batch of unresolved claims yields to other tenants on the next pass. A busy subscription parks tenant heads in a FIFO and releases one waiter on completion. Redis tests cover 1,024 waiting tenants, admission replay, retry completion, recovery after repair and conversion of an existing ready backlog.
+
+Standalone verification passed 577 tests. The Docker-backed profile passed all 626 tests with 97.86% line coverage and 96.28% branch coverage. At 20 deliveries/s across 16 tenants on two workers, all 320 measured deliveries succeeded once on their first attempt and arrived in tenant order. Healthy-tenant p95 was 13.4 ms with fast receivers and 12.1 ms with one receiver delaying responses by 500 ms.
+
+## 2026-11-29 — Recovery and subscription health follow-up
+
+A send retains its claim until both tenant queues have advanced. Stale recovery checks the durable tenant head and the ready list when the sending list is missing. Redis regression tests exercise both repairs and check that successors wake once.
+
+Ready heads for the same subscription take turns across replicas. A success wins ties at the same occurrence time. A late success counts only subsequent failures, using a private timestamp index with the delivery retention period. Older rows supply their most recent failure time when detailed history is unavailable. The dispatch read path tolerates malformed operational timestamps, and the HTTP integration test verifies replacement with the actual successful delivery time.
+
+Standalone verification passed 577 tests. The Docker-backed profile passed all 623 tests, with 97.88% line coverage and 96.34% branch coverage.
+
+## 2026-11-29 — Dispatch ownership and recovery fixes
+
+Concrete subscriptions require an exact match with the tenant on the source event before each send. System subscriptions retain cross-tenant delivery. Subscription success, failure and trigger timestamps retain the latest occurrence when sends complete out of order.
+
+Admission returns a failed lookup or handoff to the front of pending under its claim token. Replaying an interrupted handoff completes the original tenant lane. Send claims move the ready ID only after recording ownership. Redis regression tests cover command failures, FIFO order after repair, stale claim rejection and out-of-order subscription updates. The Docker-backed verification profile passed all 616 tests with 97.98% line coverage and 96.44% branch coverage.
+
 ## 2026-11-29 — Bounded concurrent tenant sends
 
 Each replica defaults to four concurrent sends. Redis exposes only one head per tenant across the fleet. The scheduler claims only when a local slot is available and waits for accepted sends during graceful shutdown. New admissions wake a local sender immediately. A periodic poll picks up work admitted by another replica, retries and successors. A Redis-backed HTTP test holds one response open and verifies another tenant completes while the held tenant's follower waits.

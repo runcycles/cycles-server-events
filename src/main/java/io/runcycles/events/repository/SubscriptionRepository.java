@@ -2,6 +2,7 @@ package io.runcycles.events.repository;
 
 import static io.runcycles.events.logging.LogSanitizer.safe;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -18,13 +19,14 @@ import org.springframework.stereotype.Repository;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 
+import java.time.DateTimeException;
 import java.time.Instant;
 
 @Repository
 public class SubscriptionRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(SubscriptionRepository.class);
-    private static final int MAX_CAS_ATTEMPTS = 128;
+    static final int MAX_CAS_ATTEMPTS = 128;
 
     private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
@@ -37,6 +39,7 @@ public class SubscriptionRepository {
             elseif not subscription or subscription ~= ARGV[4] then
               return 0
             end
+            redis.call('ZCARD', KEYS[4]) -- validate the outbox before committing a terminal state
             redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
             redis.call('SET', KEYS[3], ARGV[5], 'NX')
             redis.call('ZADD', KEYS[4], ARGV[6], ARGV[7])
@@ -90,7 +93,14 @@ public class SubscriptionRepository {
             if (encrypted != null) {
                 row.set("headers", objectMapper.readTree(cryptoService.decrypt(encrypted.asText())));
             }
-            return objectMapper.treeToValue(row, Subscription.class);
+            Instant triggered = readTimestamp(objectMapper, row.remove("last_triggered_at"));
+            Instant success = readTimestamp(objectMapper, row.remove("last_success_at"));
+            Instant failure = readTimestamp(objectMapper, row.remove("last_failure_at"));
+            Subscription subscription = objectMapper.treeToValue(row, Subscription.class);
+            subscription.setLastTriggeredAt(triggered);
+            subscription.setLastSuccessAt(success);
+            subscription.setLastFailureAt(failure);
+            return subscription;
         } catch (Exception e) {
             LOG.error("Failed to read webhook subscription: subscription_id={}", safe(subscriptionId), e);
             throw new IllegalStateException("Failed to read webhook subscription", e);
@@ -122,6 +132,19 @@ public class SubscriptionRepository {
             int defaultDisableAfter,
             DispatcherEventTask disableEventTask,
             DispatcherEventTask deliveryFailedEventTask) {
+        return finalizeDeliveryFailure(subscriptionId, claim, failedDelivery, occurredAt, defaultDisableAfter,
+                disableEventTask, deliveryFailedEventTask, true);
+    }
+
+    public TerminalFailureUpdate finalizeDeliveryFailure(
+            String subscriptionId,
+            ClaimedDelivery claim,
+            Delivery failedDelivery,
+            Instant occurredAt,
+            int defaultDisableAfter,
+            DispatcherEventTask disableEventTask,
+            DispatcherEventTask deliveryFailedEventTask,
+            boolean dispatched) {
         if (subscriptionId == null || subscriptionId.isBlank() || failedDelivery == null
                 || failedDelivery.getDeliveryId() == null || failedDelivery.getDeliveryId().isBlank()
                 || failedDelivery.getStatus() != DeliveryStatus.FAILED
@@ -141,7 +164,7 @@ public class SubscriptionRepository {
                 if (currentDelivery == null) {
                     return new TerminalFailureUpdate(false, false, false, 0, false, null);
                 }
-                if (!isTransitionableDelivery(currentDelivery)) {
+                if (!isTransitionableDelivery(currentDelivery, claim)) {
                     return new TerminalFailureUpdate(false, true, false, 0, false, null);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -153,11 +176,8 @@ public class SubscriptionRepository {
                 String disableTaskJson = "";
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
-                    JsonNode failureNode = sub.path("consecutive_failures");
-                    long currentFailures = failureNode.isIntegralNumber() && failureNode.canConvertToLong()
-                            ? Math.max(0, failureNode.longValue()) : 0;
-                    failures = currentFailures >= Integer.MAX_VALUE
-                            ? Integer.MAX_VALUE : (int) currentFailures + 1;
+                    // The queue serializes this subscription across replicas. Their clocks can disagree.
+                    failures = (int) Math.min((long) failureCount(sub) + 1, Integer.MAX_VALUE);
                     JsonNode thresholdNode = sub.path("disable_after_failures");
                     int threshold = thresholdNode.isIntegralNumber() && thresholdNode.canConvertToInt()
                             && thresholdNode.intValue() > 0
@@ -167,8 +187,8 @@ public class SubscriptionRepository {
                     boolean disableEligible = "ACTIVE".equals(previous) || "PAUSED".equals(previous);
                     disabledNow = disableEligible && failures > threshold;
                     sub.put("consecutive_failures", failures);
-                    sub.put("last_triggered_at", occurredAt.toString());
-                    sub.put("last_failure_at", occurredAt.toString());
+                    if (dispatched) putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_failure_at", occurredAt);
                     if (disabledNow) {
                         sub.put("status", WebhookStatus.DISABLED.name());
                         if (disableEventTask.event().getData() != null) {
@@ -215,7 +235,7 @@ public class SubscriptionRepository {
             }
             throw new CasExhaustedException(
                     "delivery or subscription changed too frequently to finalize failure");
-        } catch (CasExhaustedException e) {
+        } catch (CasExhaustedException | DeliveryQueueRepository.DeliveryTargetChangedException e) {
             throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically finalize webhook delivery failure: delivery_id={} subscription_id={} occurred_at={} default_disable_after={}",
@@ -251,7 +271,7 @@ public class SubscriptionRepository {
                 if (currentDelivery == null) {
                     return new DeliverySuccessUpdate(false, false, false);
                 }
-                if (!isTransitionableDelivery(currentDelivery)) {
+                if (!isTransitionableDelivery(currentDelivery, claim)) {
                     return new DeliverySuccessUpdate(false, true, false);
                 }
                 String currentSubscription = jedis.get(subscriptionKey);
@@ -260,8 +280,8 @@ public class SubscriptionRepository {
                 if (subscriptionFound) {
                     ObjectNode sub = requireObject(currentSubscription);
                     sub.put("consecutive_failures", 0);
-                    sub.put("last_triggered_at", occurredAt.toString());
-                    sub.put("last_success_at", occurredAt.toString());
+                    putLatestTimestamp(objectMapper, sub, "last_triggered_at", occurredAt);
+                    putLatestTimestamp(objectMapper, sub, "last_success_at", occurredAt);
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
@@ -283,13 +303,33 @@ public class SubscriptionRepository {
             }
             throw new CasExhaustedException(
                     "delivery or subscription changed too frequently to finalize success");
-        } catch (CasExhaustedException e) {
+        } catch (CasExhaustedException | DeliveryQueueRepository.DeliveryTargetChangedException e) {
             throw e;
         } catch (Exception e) {
             LOG.error("Failed to atomically finalize webhook delivery success: delivery_id={} subscription_id={} occurred_at={}",
                     safe(successfulDelivery.getDeliveryId()), safe(subscriptionId), occurredAt, e);
             throw new IllegalStateException("Failed to finalize webhook delivery success", e);
         }
+    }
+
+    private static int failureCount(ObjectNode row) {
+        JsonNode count = row.path("consecutive_failures");
+        if (!count.isIntegralNumber() || !count.canConvertToLong()) return 0;
+        return (int) Math.clamp(count.longValue(), 0L, Integer.MAX_VALUE);
+    }
+
+    private static Instant readTimestamp(ObjectMapper objectMapper, JsonNode value) {
+        if (value == null) return null;
+        try {
+            return objectMapper.treeToValue(value, Instant.class);
+        } catch (JsonProcessingException | DateTimeException | ArithmeticException malformed) {
+            return null;
+        }
+    }
+
+    static void putLatestTimestamp(ObjectMapper objectMapper, ObjectNode row, String field, Instant occurredAt) {
+        Instant stored = readTimestamp(objectMapper, row.get(field));
+        if (stored == null || occurredAt.isAfter(stored)) row.put(field, occurredAt.toString());
     }
 
     private ObjectNode requireObject(String json) throws Exception {
@@ -300,7 +340,7 @@ public class SubscriptionRepository {
         return object;
     }
 
-    private boolean isTransitionableDelivery(String json) throws Exception {
+    private boolean isTransitionableDelivery(String json, ClaimedDelivery claim) throws Exception {
         JsonNode node = objectMapper.readTree(json);
         if (!node.isObject() || !node.path("status").isTextual()) {
             throw new IllegalStateException("webhook delivery must be an object with a valid status");
@@ -311,7 +351,12 @@ public class SubscriptionRepository {
         } catch (IllegalArgumentException invalidStatus) {
             throw new IllegalStateException("webhook delivery has an unknown status", invalidStatus);
         }
-        return status == DeliveryStatus.PENDING || status == DeliveryStatus.RETRYING;
+        if (status != DeliveryStatus.PENDING && status != DeliveryStatus.RETRYING) return false;
+        String expected = claim.commitTarget();
+        if (!expected.isEmpty() && !expected.equals(node.path("subscription_id").textValue())) {
+            throw new DeliveryQueueRepository.DeliveryTargetChangedException();
+        }
+        return true;
     }
 
     private static boolean validClaimFor(ClaimedDelivery claim, String deliveryId) {
