@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-01 — Multi-platform release images
+
+Release images were published for `linux/amd64` only, so ARM hosts (including Apple Silicon) ran the worker under emulation. That distorts timings in the `tools/load-test` benchmark and in any local evaluation.
+
+The release workflow now builds `linux/amd64` and `linux/arm64` images separately, loads each for a blocking Trivy scan, and pushes them only after both scans pass. Trivy runs with `TRIVY_IMAGE_SRC=docker`, so a failed local lookup cannot fall back to scanning an already published tag. The version and `latest` tags are then created with `docker buildx imagetools create` from the registry digests this run pushed, so an overlapping run cannot mix its builds into the index. The privileged binfmt image used by `setup-qemu-action` is pinned by digest, and each SARIF upload runs only if its report exists. The per-platform `VERSION-amd64` and `VERSION-arm64` tags remain published. The Dockerfile's Maven stage runs on `$BUILDPLATFORM`, so the JAR is built natively and only the runtime layer is emulated during the arm64 build. SARIF results upload under separate categories (`trivy-container`, `trivy-container-arm64`).
+
+Verification: local `docker buildx build` for both platforms succeeded (62 s and 84 s); the arm64 image reported `linux/arm64`, ran as `aarch64` under emulation against Redis and returned `{"status":"UP"}` from `/actuator/health/readiness`. The push and `imagetools` steps run on a published release or a manual `workflow_dispatch`, and were not executed locally. No application code changed, so test coverage is unaffected.
+
 ## 2026-12-01 — Release preparation for 0.1.25.32
 
 This release includes PR #198 and PR #199. It preserves terminal checkpoints across Redis 7 ACL denials, restores delivery history after retargeting, quarantines unreadable outbox tasks and matches IPv6 allowlist literals across equivalent spellings. The upgrade notes list the Redis permissions for both terminal scripts and explain partial writes on Redis 6. The Maven revision and load-test image default are 0.1.25.32.

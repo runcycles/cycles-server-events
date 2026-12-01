@@ -20,6 +20,12 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [Unreleased]
+
+### Changed
+
+- Release images are published for `linux/amd64` and `linux/arm64`. The version and `latest` tags are multi-platform indexes; per-platform `VERSION-amd64` and `VERSION-arm64` tags are also published. Each platform passes its own Trivy scan before anything is pushed.
+
 ## [0.1.25.32] — 2026-12-01
 
 Includes PR #198 and PR #199.
