@@ -22,6 +22,10 @@ breaking.
 
 ## [Unreleased]
 
+### Changed
+
+- Release images are published for `linux/amd64` and `linux/arm64`. The version and `latest` tags are multi-platform indexes; per-platform `VERSION-amd64` and `VERSION-arm64` tags are also published. Each platform passes its own Trivy scan before anything is pushed.
+
 ### Fixed
 
 - Webhook dispatch could stop for every tenant after a pre-send deferral, for example while a signing secret was not yet readable. A tenant's next delivery could miss its wakeup while the resumed head finished, and every delivery queued behind it on the same subscriptions stayed pending. The worker now readmits that delivery itself. (#203)

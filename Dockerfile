@@ -1,4 +1,6 @@
-FROM maven:3.9-eclipse-temurin-21 AS build
+# The JAR is platform independent, so Maven always runs on the build host's
+# native platform; only the runtime stage is built per target platform.
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /app
 COPY pom.xml .
 RUN mvn dependency:go-offline -B
