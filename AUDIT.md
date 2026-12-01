@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-01 — Release preparation for 0.1.25.32
+
+This release includes PR #198 and PR #199. It preserves terminal checkpoints across Redis 7 ACL denials, restores delivery history after retargeting, quarantines unreadable outbox tasks and matches IPv6 allowlist literals across equivalent spellings. The upgrade notes list the Redis permissions for both terminal scripts and explain partial writes on Redis 6. The Maven revision and load-test image default are 0.1.25.32.
+
 ## 2026-12-01 — IPv6 allowlist literals and #198 follow-ups
 
 `WebhookUrlGuard` now canonicalizes a bracketed IPv6 pattern host with okhttp, the same parser that produces the target host. The admin `WebhookUrlValidator` compares IPv6 literals exactly as written, so it accepted `https://[2001:0db8::1]/*` together with that URL, while events compared the canonical target `[2001:db8::1]` against the literal pattern and blocked every delivery. Admin is stricter only in the safe direction: there, a pattern and URL written in different forms are rejected when the subscription is saved. A malformed literal such as `[2001::db8::1]` matches nothing. `WebhookUrlGuardTest.patternsRespectOriginAndPathBoundaries` covers non-canonical, different and malformed literals.

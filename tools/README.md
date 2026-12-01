@@ -17,7 +17,7 @@ Repeat with `--scale worker=2` to measure replica scaling. Each run warms up wit
 
 | Environment variable | Default | Meaning |
 | --- | ---: | --- |
-| `EVENTS_IMAGE` | `ghcr.io/runcycles/cycles-server-events:0.1.25.31` | Worker image under test |
+| `EVENTS_IMAGE` | `ghcr.io/runcycles/cycles-server-events:0.1.25.32` | Worker image under test |
 | `LOAD_COUNT` | 160 | Deliveries per measured scenario |
 | `LOAD_TENANTS` | 8 | Number of tenants sharing the input evenly. Tenant zero is slow in the mixed phase. |
 | `LOAD_HEALTHY_P95_LIMIT_MS` | 0 | Optional p95 ceiling for healthy tenants. Zero disables the timing assertion. |

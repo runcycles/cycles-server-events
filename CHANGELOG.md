@@ -20,7 +20,9 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
-## [Unreleased]
+## [0.1.25.32] — 2026-12-01
+
+Includes PR #198 and PR #199.
 
 ### Fixed
 
