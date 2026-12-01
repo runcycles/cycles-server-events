@@ -22,6 +22,10 @@ breaking.
 
 ## [Unreleased]
 
+### Added
+
+- `tools/load-test/run-benchmark.sh` runs the slow-receiver load test across releases or local images and collects every measured trial as JSON lines. See `tools/README.md`.
+
 ### Changed
 
 - Release images are published for `linux/amd64` and `linux/arm64`. The version and `latest` tags are multi-platform indexes; per-platform `VERSION-amd64` and `VERSION-arm64` tags are also published. Each platform passes its own Trivy scan before anything is pushed.

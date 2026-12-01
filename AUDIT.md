@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-01 — Load-test runner for deployment comparisons
+
+`tools/load-test` measured one deployment per Compose invocation and left result collection to the operator. The runner behind the published per-tenant dispatch comparison lived only in the documentation site. It now lives here as `tools/load-test/run-benchmark.sh`, next to the harness it drives, and accepts a local image reference as well as a release, so a checkout can be compared against a published release with the same script.
+
+The runner gives each invocation a unique Compose project, runs Compose in the background so an interrupt reaches its trap, and removes containers, volumes, network and the built load image on exit or signal. A teardown failure fails the run. Before appending, every measured record must match the field sequence `dispatch.py` prints and arrive in the harness's fast/mixed order, and the count must equal `2 × LOAD_REPEATS`. Worker count, tenant count (2 to `LOAD_COUNT`, as `dispatch.py` requires), `LOAD_COUNT` and `LOAD_REPEATS` are validated before Docker starts. An image reference is checked only for characters that would break the JSON label (quotes, backslashes, whitespace, control characters); Docker validates the reference itself, so registry forms such as `[::1]:5000/team/worker:dev` work. Numbers in a record must be valid JSON numbers (no leading zeros). `.gitattributes` keeps shell scripts LF so they run from Windows checkouts mounted into Linux.
+
+Verification: stub-Docker tests cover a good release and an image reference (records identical to the published format), invalid characters, malformed and duplicated records, a leading-zero number, tenant bounds, teardown failure and an octal-looking `LOAD_REPEATS`. The argument check behaves identically under Git Bash, bash, BusyBox `sh` and dash. Real runs at `LOAD_COUNT=160` passed for a local build of main (1 worker, 8 tenants) and 0.1.25.32 (2 workers, 16 tenants) with no containers or load images left behind. No application code changed.
+
 ## 2026-12-01 — Retained follower stranded when its wakeup was dropped (#203)
 
 **Symptom.** Under pre-send deferrals, dispatch intermittently stopped for every tenant. Followers of a deferred tenant head were left in `dispatch:ordering:tenant:{tenant}` with `resume:` markers in `dispatch:sending:subscriptions`, but in no send lane, the ready list, pending, processing or retry. Each stranded follower headed a subscription order list, so other tenants' heads on those subscriptions never ran.
