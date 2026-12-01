@@ -405,6 +405,10 @@ class WebhookUrlGuardTest {
         assertThat(guard.matchesGlob("https://[2001:db8::1]/", "https://[2001:db8::1]/*")).isTrue();
         assertThat(guard.matchesGlob("https://[2001:db8::1]/hooks/item", "https://*/hooks/*")).isTrue();
         assertThat(guard.matchesGlob("https://[2001:db8::1]:8443/hooks/item", "https://*/hooks/*")).isFalse();
+        // Admin accepts the pattern as written; the target host arrives in okhttp's canonical form.
+        assertThat(guard.matchesGlob("https://[2001:0db8:0:0::1]/hooks/item", "https://[2001:0DB8:0000::1]/hooks/*")).isTrue();
+        assertThat(guard.matchesGlob("https://[2001:db8::1]/hooks/item", "https://[2001:db8::2]/hooks/*")).isFalse();
+        assertThat(guard.matchesGlob("https://[2001:db8::1]/hooks/item", "https://[2001::db8::1]/hooks/*")).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test:invalid/")).isFalse();
         assertThat(guard.matchesGlob("https://elsewhere.test/hooks/item", rule)).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/hooks/nested/item", rule)).isTrue();

@@ -452,7 +452,11 @@ Before starting the new workers, verify that their Redis ACL permits access to `
 When a terminal delivery was retargeted after HTTP, recovery may need `ZSCORE`,
 `ZCARD`, `ZADD` and `ZREM` on its two `deliveries:{subscription_id}` history
 indexes. A denied write leaves the checkpoint available for recovery after the
-worker's Redis permissions are restored.
+worker's Redis permissions are restored. The worker checks every write's
+permission before making any change only on Redis 7 or later. On Redis 6 the
+writes before a denied one stay applied, and recovery can count a subscription's
+health update twice. Grant every command listed here before running workers on
+Redis 6.
 
 The worker uses `dispatch:send:overflow:{fifoKey}` for arrivals during tenant or subscription list repair. The worker ACL needs `RENAME` to promote this list after the restored list drains. Workers upgrading with active subscription queues from PR #189 builds through `27e0a4c` also need temporary access to `dispatch:overflow:dispatch:send:order:subscription:*` to adopt those queues. Restore any tenant lists under repair before switching from those builds so their original positions are available to the new lane index. Draining the previous build before switching also completes the migration.
 

@@ -320,9 +320,13 @@ public class WebhookUrlGuard {
         }
     }
 
-    /** Lowercase and punycode each literal label; wildcard labels stay as written. */
+    /**
+     * Lowercase and punycode each literal label; wildcard labels stay as written.
+     * An IPv6 literal takes the same canonical form okhttp gives the target host,
+     * so {@code [2001:0db8::1]} matches {@code [2001:db8::1]}.
+     */
     private static String asciiHostPattern(String host) {
-        if (host.startsWith("[")) return host.toLowerCase(java.util.Locale.ROOT);
+        if (host.startsWith("[")) return okhttp3.HttpUrl.get("http://" + host + "/").uri().getHost();
         String[] labels = host.split("\\.", -1);
         for (int i = 0; i < labels.length; i++) {
             String label = labels[i];
