@@ -1,5 +1,15 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-01 — Randomized dispatch-order integration test
+
+PR #189's verification cited a randomized Redis run (720 deliveries, 12 tenants, nine subscriptions) that was never committed. `RandomizedDispatchOrderIntegrationTest` now runs the real dispatcher against Testcontainers Redis with 720 deliveries from 12 tenants across nine shared system subscriptions. While they drain, the receiver retargets about 12% of first requests in flight and answers about 10% with 503, and a chaos thread briefly removes signing secrets so heads defer before HTTP. The test asserts that every delivery succeeds at the subscription its row names, that the queues drain, that first attempts arrive in enqueue order per tenant and per subscription, and that `cycles_webhook_delivery_retargeted_result_total` equals the injected retargets. `-Ddispatch.random.seed`, `-Ddispatch.random.deliveries`, `-Ddispatch.random.retarget-rate`, `-Ddispatch.random.retry-rate` and `-Ddispatch.random.deferrals` reproduce or narrow a run. On a timeout it prints delivery statuses, every `dispatch:*` key and the scheduler and sender threads.
+
+The test found an intermittent stall (#203). With deferrals only, it stalled in four consecutive runs: followers of a deferred head were left in `dispatch:ordering:tenant:{tenant}` with `resume:` markers and no lane. Because each follower headed a subscription order list, dispatch stopped for every tenant. Later runs passed: five without tracing, three with Redis `MONITOR`. One full run injected 87 retargets, 88 retries and 22 deferrals and kept order. The root cause is not yet identified, so this test can fail CI until #203 is fixed.
+
+`DeferredHeadFollowersIntegrationTest` covers the minimal case (one tenant, a deferred head, two followers on other subscriptions); it passes.
+
+Test-only change; no application code changed.
+
 ## 2026-12-01 — Release preparation for 0.1.25.32
 
 This release includes PR #198 and PR #199. It preserves terminal checkpoints across Redis 7 ACL denials, restores delivery history after retargeting, quarantines unreadable outbox tasks and matches IPv6 allowlist literals across equivalent spellings. The upgrade notes list the Redis permissions for both terminal scripts and explain partial writes on Redis 6. The Maven revision and load-test image default are 0.1.25.32.
