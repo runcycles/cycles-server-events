@@ -27,6 +27,18 @@ Repeat with `--scale worker=2` to measure replica scaling. Each run warms up wit
 
 Each JSON result reports the observed input rate, completions per second across the full run, and time to drain after input stops. Healthy-tenant latency runs from issuing the Redis enqueue to reading the POST body at the receiver. Percentiles exclude tenant zero in both scenarios. The backlog count covers requests the receiver had yet to read when the last enqueue returned. An immediate-response run that keeps up with paced input measures that input rate. Use a burst to measure how fast the worker drains a backlog. Set `LOAD_TENANTS=16` at 20 deliveries/s to offer the slow tenant 1.25/s, below its 2/s ceiling. Set `LOAD_HEALTHY_P95_LIMIT_MS=250` to fail the run if any measured phase exceeds the healthy-tenant latency target.
 
+## `repair/readmit-stranded-tenant-head.lua` — readmit a stranded tenant head (#203)
+
+Events workers before the #203 fix could leave a tenant's next delivery parked in `dispatch:ordering:tenant:{tenant}` with no wakeup, and dispatch stopped for every tenant sharing its subscriptions. Upgrading prevents new strands but does not wake existing ones. Run the script once per tenant ordering list; it is safe against a live deployment and safe to repeat:
+
+```sh
+redis-cli --scan --pattern 'dispatch:ordering:tenant:*' | while read -r fifo; do
+  redis-cli --eval tools/repair/readmit-stranded-tenant-head.lua "$fifo"
+done
+```
+
+It returns the readmitted delivery ID, or nil when that list's head was not stranded. Add your usual `redis-cli` connection and authentication options.
+
 ## `EvidenceKeygen.java` — CyclesEvidence identity keygen (v0.1)
 
 Generates an Ed25519 signing keypair and prints the three environment variables

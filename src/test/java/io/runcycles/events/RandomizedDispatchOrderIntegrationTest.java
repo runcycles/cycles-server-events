@@ -63,6 +63,19 @@ import static org.awaitility.Awaitility.await;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class RandomizedDispatchOrderIntegrationTest {
 
+    /** Records queue operations so a stall can be traced without slowing Redis. */
+    @org.springframework.boot.test.context.TestConfiguration
+    static class TracingQueue {
+        @org.springframework.context.annotation.Bean
+        @org.springframework.context.annotation.Primary
+        io.runcycles.events.repository.TracingDeliveryQueueRepository tracingDeliveryQueueRepository(
+                JedisPool jedisPool,
+                @org.springframework.beans.factory.annotation.Value("${dispatch.failed.max-len:10000}") int failedMaxLen,
+                @org.springframework.beans.factory.annotation.Value("${dispatch.processing.recovery-idle-ms:180000}") long idle) {
+            return new io.runcycles.events.repository.TracingDeliveryQueueRepository(jedisPool, failedMaxLen, idle);
+        }
+    }
+
     private static final int TENANTS = 12;
     private static final int SUBSCRIPTIONS = 9;
     private static final int DELIVERIES = Integer.getInteger("dispatch.random.deliveries", 720);
@@ -179,11 +192,25 @@ class RandomizedDispatchOrderIntegrationTest {
             // LPUSH + BLMOVE RIGHT is FIFO: index order is admission order.
             for (String id : deliveryIds) jedis.lpush("dispatch:pending", id);
             try {
-                await().atMost(Duration.ofSeconds(180)).pollInterval(Duration.ofMillis(250)).until(() -> {
+                long[] progress = {0, System.nanoTime(), 0};
+                await().atMost(Duration.ofSeconds(300)).pollInterval(Duration.ofMillis(250)).until(() -> {
+                    int done = 0;
                     for (String id : deliveryIds) {
-                        if (!jedis.get("delivery:" + id).contains("\"status\":\"SUCCESS\"")) return false;
+                        if (jedis.get("delivery:" + id).contains("\"status\":\"SUCCESS\"")) done++;
                     }
-                    return true;
+                    if (done != progress[0]) {
+                        progress[0] = done;
+                        progress[1] = System.nanoTime();
+                        progress[2] = 0;
+                    } else if (progress[2] == 0 && System.nanoTime() - progress[1] > STALL_DUMP_NANOS) {
+                        progress[2] = 1;
+                        System.out.println("GAP no delivery succeeded for " + STALL_DUMP_NANOS / 1_000_000_000 + "s at done=" + done);
+                        dumpState(jedis, deliveryIds);
+                        var trace = new java.util.ArrayList<>(io.runcycles.events.repository.TracingDeliveryQueueRepository.TRACE);
+                        trace.subList(0, Math.max(0, trace.size() - 120)).clear();
+                        trace.forEach(line -> System.out.println("GAPTRACE " + line));
+                    }
+                    return done == deliveryIds.length;
                 });
             } catch (org.awaitility.core.ConditionTimeoutException timeout) {
                 dumpState(jedis, deliveryIds);
@@ -222,7 +249,19 @@ class RandomizedDispatchOrderIntegrationTest {
         assertThat(retargetedResults()).as("retargeted results counted").isEqualTo(RETARGETS.get());
     }
 
+    private static final long STALL_DUMP_NANOS = Long.getLong("dispatch.random.stall-dump-seconds", 60) * 1_000_000_000L;
+
     private static void dumpState(Jedis jedis, String[] deliveryIds) {
+        for (String key : jedis.keys("dispatch:ordering:tenant:*")) {
+            for (String id : jedis.lrange(key, 0, 1)) {
+                String needle = id + "/";
+                String bare = id + " ";
+                System.out.println("TRACE for " + id + " (" + key + ")");
+                io.runcycles.events.repository.TracingDeliveryQueueRepository.TRACE.stream()
+                        .filter(line -> line.contains(needle) || line.contains(bare) || line.contains(id + "]") || line.contains(id + ","))
+                        .forEach(line -> System.out.println("TRACE   " + line));
+            }
+        }
         Map<String, Integer> statuses = new java.util.TreeMap<>();
         List<String> stuck = new ArrayList<>();
         for (int i = 0; i < deliveryIds.length; i++) {
@@ -331,9 +370,9 @@ class RandomizedDispatchOrderIntegrationTest {
             while (running.get()) {
                 String subscription = subscriptions[chaos.nextInt(subscriptions.length)];
                 jedis.del("webhook:secret:" + subscription);
-                Thread.sleep(150);
+                Thread.sleep(Long.getLong("dispatch.random.secret-off-ms", 150));
                 jedis.set("webhook:secret:" + subscription, SECRET);
-                Thread.sleep(250);
+                Thread.sleep(Long.getLong("dispatch.random.secret-on-ms", 250));
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

@@ -20,6 +20,13 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [Unreleased]
+
+### Fixed
+
+- Webhook dispatch could stop for every tenant after a pre-send deferral, for example while a signing secret was not yet readable. A tenant's next delivery could miss its wakeup while the resumed head finished, and every delivery queued behind it on the same subscriptions stayed pending. The worker now readmits that delivery itself. (#203)
+  - Upgrading does not wake deliveries an earlier version already stranded. Signs: deliveries stay `PENDING` while a `dispatch:ordering:tenant:{tenant}` list persists and nothing is sent. Run `tools/repair/readmit-stranded-tenant-head.lua` once per list (usage is in the script). It readmits the list's head only when that head has no send lane, send or processing claim, pending entry, recovery staging, scheduled retry or readmission in flight, and it is safe to repeat.
+
 ## [0.1.25.32] — 2026-12-01
 
 Includes PR #198 and PR #199.
