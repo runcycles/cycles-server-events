@@ -446,6 +446,19 @@ public class DeliveryQueueRepository {
             end
             local lane, successor = prepare_finish(ARGV[4], KEYS[6], KEYS[7], ARGV[1], KEYS[8])
             redis.call('ZSCORE', KEYS[2], ARGV[1])
+            -- A retained send that already heads its tenant FIFO was woken while it still
+            -- owned this claim, and admission dropped that wakeup as a duplicate. Replace it
+            -- unless a readmission or a scheduled retry already covers it. Publish before
+            -- any other write, pending first, so a rejected write leaves the ack retryable.
+            if ARGV[3] == 'RETAIN' and ARGV[4] == 'SEND' then
+              local queue = redis.call('HGET', KEYS[4], ARGV[1])
+              if queue and redis.call('LINDEX', queue, 0) == ARGV[1]
+                 and redis.call('SISMEMBER', 'dispatch:send:readmitting', ARGV[1]) == 0
+                 and not redis.call('ZSCORE', 'dispatch:retry', ARGV[1]) then
+                redis.call('LPUSH', KEYS[5], ARGV[1])
+                redis.call('SADD', 'dispatch:send:readmitting', ARGV[1])
+              end
+            end
             if ARGV[4] ~= 'SEND' then redis.call('SREM', 'dispatch:send:readmitting', ARGV[1]) end
             if ARGV[3] == 'REROUTE' then
               redis.call('LLEN', KEYS[5])
