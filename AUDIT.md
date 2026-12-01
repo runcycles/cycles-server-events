@@ -1,6 +1,12 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
-## Terminal delivery writes, outbox quarantine and IPv6 allowlists
+## 2026-12-01 — IPv6 allowlist literals and #198 follow-ups
+
+`WebhookUrlGuard` now canonicalizes a bracketed IPv6 pattern host with okhttp, the same parser that produces the target host. The admin `WebhookUrlValidator` compares IPv6 literals exactly as written, so it accepted `https://[2001:0db8::1]/*` together with that URL, while events compared the canonical target `[2001:db8::1]` against the literal pattern and blocked every delivery. Admin is stricter only in the safe direction: there, a pattern and URL written in different forms are rejected when the subscription is saved. A malformed literal such as `[2001::db8::1]` matches nothing. `WebhookUrlGuardTest.patternsRespectOriginAndPathBoundaries` covers non-canonical, different and malformed literals.
+
+The CHANGELOG now records #198, including the new history-index ACL commands and dead-letter fields. OPERATIONS.md states that all-or-nothing terminal writes need Redis 7. The #198 entry below now has a date in its heading.
+
+## 2026-12-01 — Terminal delivery writes, outbox quarantine and IPv6 allowlists
 
 Terminal failure and success scripts check their Redis inputs before writing. On Redis 7 and later they check permission for each planned write, including the optional auto-disable alert. The scripts clear the terminal receipt last. When a delivery was retargeted after HTTP, the final row identifies the subscription that answered, and any moved history index entry returns to that subscription with its original score.
 

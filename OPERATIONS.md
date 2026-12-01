@@ -449,11 +449,6 @@ For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starti
 
 Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `EVALSHA` and `EVAL` for ready polling, `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
-When a terminal delivery was retargeted after HTTP, recovery may need `ZSCORE`,
-`ZCARD`, `ZADD` and `ZREM` on its two `deliveries:{subscription_id}` history
-indexes. A denied write leaves the checkpoint available for recovery after the
-worker's Redis permissions are restored.
-
 The worker uses `dispatch:send:overflow:{fifoKey}` for arrivals during tenant or subscription list repair. The worker ACL needs `RENAME` to promote this list after the restored list drains. Workers upgrading with active subscription queues from PR #189 builds through `27e0a4c` also need temporary access to `dispatch:overflow:dispatch:send:order:subscription:*` to adopt those queues. Restore any tenant lists under repair before switching from those builds so their original positions are available to the new lane index. Draining the previous build before switching also completes the migration.
 
 If an in-flight send stays stale, inspect its entry in `dispatch:send:members` and the head of the referenced tenant list. Recovery retains the claim when it cannot identify that head. Restore the original membership and tenant list before retrying recovery.
@@ -461,6 +456,22 @@ If an in-flight send stays stale, inspect its entry in `dispatch:send:members` a
 Inspect `dispatch:send:order:subscription:{subId}` for the subscription’s admission order across tenants. The first entry retains its position through a pre-send deferral. Active reservations are recorded in `dispatch:sending:subscriptions`. If `dispatch:sending:subscriptions:in-use` exists while that hash is missing, workers hold their claims until the hash is restored.
 
 When repairing the ready queue, restore `dispatch:send:ready`, its membership set `dispatch:send:ready:members`, and its migration counter `dispatch:send:ready:legacy-remaining` together from the same point in time.
+
+### Redis ACL for terminal delivery writes
+
+Before rollout, verify that the worker can run `EVAL` with the keys below and has the listed command permissions on each key. Both the success and final-failure scripts check claim ownership and write the delivery row last.
+
+| Redis key | Required commands | When used |
+| --- | --- | --- |
+| `dispatch:sending:claim_owner` or `dispatch:processing:claim_owner` | `HGET` | Check the token in the claim's owner hash. |
+| `delivery:{delivery_id}` | `GET`, `SET` | Read the delivery and save its terminal state with `KEEPTTL`. |
+| `webhook:{contacted_subscription_id}` | `GET`, `SET`, `TYPE` | Read and update subscription health. Recovery uses `TYPE` when the stored key has the wrong type. |
+| `dispatcher:event-outbox:task:{task_id}` | `SET` | Stage the final-failure event and, when the subscription is disabled, its disable event. Both use `NX`. |
+| `dispatcher:event-outbox:pending` | `ZCARD`, `ZADD` | Check the outbox and schedule each newly staged event on final failure. |
+| `deliveries:{replacement_subscription_id}` | `ZSCORE`, `ZREM` | On recovery after a retarget, find and remove the delivery from the replacement subscription's history. |
+| `deliveries:{contacted_subscription_id}` | `ZCARD`, `ZADD` | Restore the entry to the contacted subscription's history, preserving any existing score with `NX`. |
+
+On Redis 7 and later the worker checks permission for every planned write before applying the first one. On Redis 6, an ACL denial leaves earlier writes in place. For example, recovery can move a history entry and then fail to save the delivery row. Restore the missing permission so the worker can finish the checkpoint.
 
 ### Rolling back tenant-ordered dispatch
 

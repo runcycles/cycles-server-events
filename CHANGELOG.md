@@ -20,6 +20,21 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [Unreleased]
+
+### Fixed
+
+- On Redis 7 or later, the worker checks every planned terminal write before applying the first one. If an ACL denies a write, recovery can finalize the delivery once permissions are restored. On Redis 6, earlier writes stay applied. Verify the worker's permissions before rollout using the [terminal delivery ACL checklist](OPERATIONS.md#redis-acl-for-terminal-delivery-writes). (#198)
+- A delivery whose row was retargeted after its HTTP response now names the subscription that answered, and its history entry moves back to that subscription's `deliveries:{subscription_id}` index with its original score. (#198)
+- A dispatcher outbox task stored as the wrong Redis type is moved to `dispatcher:event-outbox:failed` instead of failing on every attempt. (#198)
+- A host `*` in `allowed_url_patterns` matches IPv6 literals, as in the admin service. (#198)
+- An IPv6 literal in a pattern matches however it is written, so `https://[2001:0db8::1]/*` matches deliveries to `https://[2001:db8::1]/`. Admin accepts such patterns, and events previously blocked those deliveries.
+
+### Upgrade
+
+- Recovering a retargeted delivery may need `ZSCORE`, `ZCARD`, `ZADD` and `ZREM` on the `deliveries:*` history indexes. Check both subscription indexes against the [terminal delivery ACL checklist](OPERATIONS.md#redis-acl-for-terminal-delivery-writes).
+- New entries in `dispatcher:event-outbox:failed` also record `payload_key` and `payload_type`. The payload is empty when the task key was missing or was not a string.
+
 ## [0.1.25.31] — 2026-11-30
 
 Includes PR #195 and PR #196. Ship together with `cycles-server-admin` 0.1.25.57, which applies the same allowlist rules when subscriptions are created or updated.
