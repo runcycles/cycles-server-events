@@ -24,7 +24,7 @@ breaking.
 
 ### Fixed
 
-- A terminal result is now written all at once. If Redis denies any write in the delivery's final step, nothing is changed and recovery finalizes the delivery later. This needs Redis 7 or later. On earlier versions, the writes before the denied one stay applied, so grant the worker every command in [OPERATIONS.md](OPERATIONS.md). (#198)
+- On Redis 7 or later, the worker checks every planned terminal write before applying the first one. If an ACL denies a write, recovery can finalize the delivery once permissions are restored. On Redis 6, earlier writes stay applied. Verify the worker's permissions before rollout using the [terminal delivery ACL checklist](OPERATIONS.md#redis-acl-for-terminal-delivery-writes). (#198)
 - A delivery whose row was retargeted after its HTTP response now names the subscription that answered, and its history entry moves back to that subscription's `deliveries:{subscription_id}` index with its original score. (#198)
 - A dispatcher outbox task stored as the wrong Redis type is moved to `dispatcher:event-outbox:failed` instead of failing on every attempt. (#198)
 - A host `*` in `allowed_url_patterns` matches IPv6 literals, as in the admin service. (#198)
@@ -32,7 +32,7 @@ breaking.
 
 ### Upgrade
 
-- Recovering a retargeted delivery may need `ZSCORE`, `ZCARD`, `ZADD` and `ZREM` on the `deliveries:*` history indexes in the worker's Redis ACL. If Redis denies one of them, the delivery is left for recovery to finalize once permissions are restored. See [OPERATIONS.md](OPERATIONS.md).
+- Recovering a retargeted delivery may need `ZSCORE`, `ZCARD`, `ZADD` and `ZREM` on the `deliveries:*` history indexes. Check both subscription indexes against the [terminal delivery ACL checklist](OPERATIONS.md#redis-acl-for-terminal-delivery-writes).
 - New entries in `dispatcher:event-outbox:failed` also record `payload_key` and `payload_type`. The payload is empty when the task key was missing or was not a string.
 
 ## [0.1.25.31] — 2026-11-30
