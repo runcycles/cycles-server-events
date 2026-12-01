@@ -20,6 +20,12 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [Unreleased]
+
+### Added
+
+- `tools/load-test/run-benchmark.sh` runs the slow-receiver load test across releases or local images and collects every measured trial as JSON lines. See `tools/README.md`.
+
 ## [0.1.25.32] — 2026-12-01
 
 Includes PR #198 and PR #199.

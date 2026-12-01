@@ -27,6 +27,20 @@ Repeat with `--scale worker=2` to measure replica scaling. Each run warms up wit
 
 Each JSON result reports the observed input rate, completions per second across the full run, and time to drain after input stops. Healthy-tenant latency runs from issuing the Redis enqueue to reading the POST body at the receiver. Percentiles exclude tenant zero in both scenarios. The backlog count covers requests the receiver had yet to read when the last enqueue returned. An immediate-response run that keeps up with paced input measures that input rate. Use a burst to measure how fast the worker drains a backlog. Set `LOAD_TENANTS=16` at 20 deliveries/s to offer the slow tenant 1.25/s, below its 2/s ceiling. Set `LOAD_HEALTHY_P95_LIMIT_MS=250` to fail the run if any measured phase exceeds the healthy-tenant latency target.
 
+### Comparing deployments
+
+`tools/load-test/run-benchmark.sh` runs the same harness across several deployments and collects every measured trial. With no arguments it runs 0.1.25.27 and 0.1.25.32 with one worker and eight tenants, then with two workers and sixteen tenants, as in the [published comparison](https://runcycles.io/blog/one-slow-webhook-receiver-stalled-every-tenant). Pass a release or an image reference, a worker count and a tenant count to run one deployment:
+
+```sh
+sh tools/load-test/run-benchmark.sh                                  # four deployments, about 20 minutes
+sh tools/load-test/run-benchmark.sh 0.1.25.32 2 16                   # one published release
+docker build -t cycles-server-events:load-test .
+sh tools/load-test/run-benchmark.sh cycles-server-events:load-test 1 8   # this checkout
+LOAD_COUNT=160 sh tools/load-test/run-benchmark.sh                   # shorter trials
+```
+
+The script appends each measured trial to `tools/load-test/my-results.jsonl` (override with `OUT`), labelled with `events_image` and `workers`. It keeps each deployment's Compose output in `tools/load-test/` and removes the deployment's containers, volumes, network and load image afterwards, including on interrupt. It exits non-zero if a deployment fails its delivery checks, if any measured trial is missing or malformed, or if teardown fails. The tenant count comes from the third argument or the default matrix, so `LOAD_TENANTS` is ignored. The script defaults `LOAD_COUNT` to 1200, the published trial size, and validates it and `LOAD_REPEATS`; `LOAD_RATE`, `LOAD_SLOW_MS` and `LOAD_HEALTHY_P95_LIMIT_MS` are read from the environment as in the table above. Releases through 0.1.25.32 are `linux/amd64` only. ARM hosts need amd64 emulation to run them (Docker Desktop includes it; on Linux, install QEMU binfmt support), and emulated timings are not comparable.
+
 ## `EvidenceKeygen.java` — CyclesEvidence identity keygen (v0.1)
 
 Generates an Ed25519 signing keypair and prints the three environment variables

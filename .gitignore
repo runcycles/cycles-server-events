@@ -7,3 +7,8 @@ target/
 *.iml
 .DS_Store
 .claude/settings.local.json
+
+# tools/load-test/run-benchmark.sh output
+tools/load-test/my-results.jsonl
+tools/load-test/cycles-dispatch-*.log
+tools/load-test/cycles-dispatch-*.jsonl
