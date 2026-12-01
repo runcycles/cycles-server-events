@@ -41,6 +41,18 @@ LOAD_COUNT=160 sh tools/load-test/run-benchmark.sh                   # shorter t
 
 The script appends each measured trial to `tools/load-test/my-results.jsonl` (override with `OUT`), labelled with `events_image` and `workers`. It keeps each deployment's Compose output in `tools/load-test/` and removes the deployment's containers, volumes, network and load image afterwards, including on interrupt. It exits non-zero if a deployment fails its delivery checks, if any measured trial is missing or malformed, or if teardown fails. The tenant count comes from the third argument or the default matrix, so `LOAD_TENANTS` is ignored. The script defaults `LOAD_COUNT` to 1200, the published trial size, and validates it and `LOAD_REPEATS`; `LOAD_RATE`, `LOAD_SLOW_MS` and `LOAD_HEALTHY_P95_LIMIT_MS` are read from the environment as in the table above. Releases through 0.1.25.32 are `linux/amd64` only. ARM hosts need amd64 emulation to run them (Docker Desktop includes it; on Linux, install QEMU binfmt support), and emulated timings are not comparable.
 
+## `repair/readmit-stranded-tenant-head.lua` — readmit a stranded tenant head (#203)
+
+Events workers before the #203 fix could leave a tenant's next delivery parked in `dispatch:ordering:tenant:{tenant}` with no wakeup, and dispatch stopped for every tenant sharing its subscriptions. Upgrading prevents new strands but does not wake existing ones. Run the script once per tenant ordering list; it is safe against a live deployment and safe to repeat:
+
+```sh
+redis-cli --scan --pattern 'dispatch:ordering:tenant:*' | while read -r fifo; do
+  redis-cli --eval tools/repair/readmit-stranded-tenant-head.lua "$fifo"
+done
+```
+
+It returns the readmitted delivery ID, or nil when that list's head was not stranded. Add your usual `redis-cli` connection and authentication options.
+
 ## `EvidenceKeygen.java` — CyclesEvidence identity keygen (v0.1)
 
 Generates an Ed25519 signing keypair and prints the three environment variables

@@ -32,31 +32,56 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # The action runs this image privileged; pin it by digest.
+          image: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      # Build fresh for the release scan, then push this exact local image only
-      # if Trivy passes. no-cache + pull keep the moving base image and apk
-      # upgrade layer current for the authoritative release artifact.
-      - name: Build image (no push, load for scan)
+      # Build each platform fresh for the release scan, then push these exact
+      # local images only if Trivy passes for both. no-cache + pull keep the
+      # moving base image and apk upgrade layer current for the authoritative
+      # release artifact. The Maven stage runs natively (--platform=$BUILDPLATFORM),
+      # so only the runtime layer is emulated for arm64.
+      - name: Build amd64 image (no push, load for scan)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
+          platforms: linux/amd64
           push: false
           load: true
           no-cache: true
           pull: true
-          tags: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}
+          tags: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}-amd64
           build-args: |
             APP_VERSION=${{ steps.version.outputs.version }}
 
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - name: Build arm64 image (no push, load for scan)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          image-ref: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}
+          context: .
+          platforms: linux/arm64
+          push: false
+          load: true
+          no-cache: true
+          pull: true
+          tags: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}-arm64
+          build-args: |
+            APP_VERSION=${{ steps.version.outputs.version }}
+
+      - name: Trivy vulnerability scan (amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Scan only the local build; never fall back to the published tag.
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}-amd64
           severity: 'HIGH,CRITICAL'
           ignore-unfixed: true
           format: 'sarif'
-          output: 'trivy-results.sarif'
+          output: 'trivy-results-amd64.sarif'
           exit-code: '1'
           # In `format: sarif` mode the action builds an all-severities report
           # unless this is set, and `exit-code` can trip on fixable findings the
@@ -64,15 +89,47 @@ jobs:
           # the blocking gate aligned on HIGH/CRITICAL.
           limit-severities-for-sarif: true
 
-      - name: Upload Trivy SARIF to Security tab
-        if: always()
+      - name: Trivy vulnerability scan (arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # Scan only the local build; never fall back to the published tag.
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}-arm64
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-results-arm64.sarif'
+          exit-code: '1'
+          limit-severities-for-sarif: true
+
+      - name: Upload Trivy SARIF to Security tab (amd64)
+        if: always() && hashFiles('trivy-results-amd64.sarif') != ''
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          sarif_file: 'trivy-results.sarif'
+          sarif_file: 'trivy-results-amd64.sarif'
           category: trivy-container
 
-      - name: Push scanned image
+      - name: Upload Trivy SARIF to Security tab (arm64)
+        if: always() && hashFiles('trivy-results-arm64.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: 'trivy-results-arm64.sarif'
+          category: trivy-container-arm64
+
+      # Push the scanned per-platform images, then publish the version and
+      # latest tags as one multi-platform index over exactly those images.
+      - name: Push scanned images and multi-platform tags
+        env:
+          IMAGE: ghcr.io/runcycles/cycles-server-events
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          docker push ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }}
-          docker tag ghcr.io/runcycles/cycles-server-events:${{ steps.version.outputs.version }} ghcr.io/runcycles/cycles-server-events:latest
-          docker push ghcr.io/runcycles/cycles-server-events:latest
+          set -euo pipefail
+          docker push "$IMAGE:$VERSION-amd64"
+          docker push "$IMAGE:$VERSION-arm64"
+          # Index the digests this run pushed, not the mutable arch tags, so an
+          # overlapping run cannot mix its builds into this release.
+          AMD64=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION-amd64")
+          ARM64=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION-arm64")
+          docker buildx imagetools create             --tag "$IMAGE:$VERSION"             --tag "$IMAGE:latest"             "$AMD64" "$ARM64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION"

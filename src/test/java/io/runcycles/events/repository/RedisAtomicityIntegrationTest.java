@@ -127,10 +127,192 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
+    /** A pool whose user may run every command except LPUSH. */
+    private JedisPool withoutLpush() {
+        try (var admin = pool.getResource()) {
+            admin.aclSetUser("no-lpush", "reset", "on", ">fixture", "~*", "&*", "+@all", "-lpush");
+        }
+        var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user("no-lpush").password("fixture").build();
+        return new JedisPool(new redis.clients.jedis.HostAndPort(REDIS.getHost(), REDIS.getMappedPort(6379)), config);
+    }
+
     private void admit(DeliveryQueueRepository queue, Jedis jedis, String id, String sub, String tenant) {
         jedis.set("delivery:" + id, "{\"subscription_id\":\"" + sub + "\"}");
         jedis.lpush("dispatch:pending", id);
         queue.enqueueForSend(queue.claimPending(1), tenant);
+    }
+
+    @Test
+    void followerParkedWhileItsWakeupWasDroppedIsWokenByItsOwnRetainAck() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            // A pre-HTTP deferral keeps the head's place and offers the follower.
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(follower.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+
+            // The head resumes and finishes before the follower's RETAIN ack lands.
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(resumed.deliveryId()).isEqualTo("head");
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            assertThat(queue.ack(resumed)).isTrue();
+            // The head's wakeup is admitted while the follower still owns its send,
+            // so admission drops it as a duplicate.
+            var wakeup = queue.claimPending(1);
+            assertThat(wakeup.deliveryId()).isEqualTo("follower");
+            assertThat(queue.enqueueForSend(wakeup, "one")).isFalse();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+
+            // The RETAIN ack must replace the dropped wakeup.
+            var readmitted = queue.claimPending(1);
+            assertThat(readmitted).as("follower must be readmitted").isNotNull();
+            assertThat(readmitted.deliveryId()).isEqualTo("follower");
+            queue.enqueueForSend(readmitted, "one");
+            var send = queue.claimReady();
+            assertThat(send.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(send, "one", pending)).isFalse();
+            assertThat(queue.ack(send)).isTrue();
+            assertThat(queue.claimPending(1)).isNull();
+            assertThat(db.keys("dispatch:*")).doesNotContain("dispatch:ordering:tenant:one", "dispatch:pending",
+                    "dispatch:send:ready", "dispatch:sending:subscriptions");
+        }
+    }
+
+    @Test
+    void operatorReadmissionDrainsAFollowerStrandedByAnEarlierVersion() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            admit(queue, db, "behind", "sub-follower", "two");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(follower.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "one")).isFalse();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            // Reproduce the state an earlier version left: no replacement wakeup.
+            db.lrem("dispatch:pending", 0, "follower");
+            db.srem("dispatch:send:readmitting", "follower");
+            assertThat(queue.claimReady()).as("tenant two is blocked behind the stranded follower").isNull();
+
+            // Repair with the shipped script. Repeating it publishes no second wakeup.
+            String repair;
+            try {
+                repair = java.nio.file.Files.readString(java.nio.file.Path.of("tools/repair/readmit-stranded-tenant-head.lua"));
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+            // A rejected publication leaves no marker, so a rerun can still repair.
+            try (var denied = withoutLpush(); var limited = denied.getResource()) {
+                assertThatThrownBy(() -> limited.eval(repair, List.of("dispatch:ordering:tenant:one"), List.of()))
+                        .isInstanceOf(JedisDataException.class).hasMessageContaining("'lpush'");
+            }
+            assertThat(db.sismember("dispatch:send:readmitting", "follower")).isFalse();
+            assertThat(db.exists("dispatch:pending")).isFalse();
+            assertThat(db.eval(repair, List.of("dispatch:ordering:tenant:one"), List.of())).isEqualTo("follower");
+            assertThat(db.eval(repair, List.of("dispatch:ordering:tenant:one"), List.of())).isNull();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            for (String id : List.of("follower", "behind")) {
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo(id);
+                if ("follower".equals(id)) {
+                    assertThat(queue.waitForTenantPredecessor(send, "one", pending)).isFalse();
+                }
+                assertThat(queue.ack(send)).isTrue();
+            }
+            assertThat(queue.claimPending(1)).isNull();
+            assertThat(queue.claimReady()).isNull();
+            assertThat(db.keys("dispatch:ordering:tenant:*")).isEmpty();
+        }
+    }
+
+    @Test
+    void failedWakeupPublicationLeavesTheRetainAckRetryable() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            admit(queue, db, "behind", "sub-follower", "two");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(queue.enqueueForSend(queue.claimPending(1), "one")).isFalse();
+
+            // Reads and SADD are allowed; only the pending publication is rejected.
+            try (var denied = withoutLpush()) {
+                assertThatThrownBy(() -> new DeliveryQueueRepository(denied).ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN))
+                        .isInstanceOf(JedisDataException.class).hasMessageContaining("'lpush'");
+            }
+            assertThat(db.sismember("dispatch:send:readmitting", "follower")).isFalse();
+            assertThat(db.hexists(DeliveryQueueRepository.SEND_MEMBERS, "follower")).isTrue();
+            assertThat(db.exists("dispatch:pending")).isFalse();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            for (String id : List.of("follower", "behind")) {
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo(id);
+                assertThat(queue.ack(send)).isTrue();
+            }
+            assertThat(queue.claimPending(1)).isNull();
+            assertThat(queue.claimReady()).isNull();
+        }
+    }
+
+    @Test
+    void retainedFollowerIsNotWokenTwiceWhileItsWakeupIsStillQueued() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            assertThat(queue.ack(resumed)).isTrue();
+            // The wakeup is still queued when the RETAIN ack lands.
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var send = queue.claimReady();
+            assertThat(send.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(send, "one", pending)).isFalse();
+            assertThat(queue.ack(send)).isTrue();
+            assertThat(queue.claimPending(1)).isNull();
+            assertThat(queue.claimReady()).isNull();
+        }
     }
 
     @Test
