@@ -45,13 +45,14 @@ public class EventRepository {
             if redis.call('GET', KEYS[3]) ~= ARGV[2] then return 0 end
             local attempts = redis.call('HINCRBY', KEYS[4], ARGV[1], 1)
             if attempts >= tonumber(ARGV[4]) then
-              local payload = redis.call('GET', KEYS[2])
+              local kind = redis.call('TYPE', KEYS[2]).ok
+              local payload = kind == 'string' and redis.call('GET', KEYS[2]) or ''
+              local dead_letter = cjson.encode({task_id=ARGV[1], payload_key=KEYS[2], payload_type=kind, payload=payload})
+              redis.call('LPUSH', KEYS[5], dead_letter)
+              redis.call('LTRIM', KEYS[5], 0, tonumber(ARGV[5]) - 1)
               redis.call('ZREM', KEYS[1], ARGV[1])
               redis.call('DEL', KEYS[2])
               redis.call('HDEL', KEYS[4], ARGV[1])
-              local dead_letter = cjson.encode({task_id=ARGV[1], payload=payload or ''})
-              redis.call('LPUSH', KEYS[5], dead_letter)
-              redis.call('LTRIM', KEYS[5], 0, tonumber(ARGV[5]) - 1)
               redis.call('DEL', KEYS[3])
               return -attempts
             end

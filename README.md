@@ -310,7 +310,7 @@ PENDING ──HTTP 2xx──► SUCCESS (reset consecutive_failures)
 | `dispatcher:event-outbox:task:{id}` | STRING | Events terminal-state Lua | Events outbox publisher | Durable `webhook.disabled` or `system.webhook_delivery_failed` publication task |
 | `dispatcher:event-outbox:lock:{id}` | STRING | Events outbox publisher | Events outbox publisher | Short owner-token publication lease; removed on ack or expiry |
 | `dispatcher:event-outbox:attempts` | HASH | Events outbox publisher | Events outbox publisher | Publish-failure count used for bounded poison-task retries |
-| `dispatcher:event-outbox:failed` | LIST | Events outbox publisher | Operators | Bounded DLQ of `{task_id,payload}` wrappers for malformed or repeatedly unpublishable tasks |
+| `dispatcher:event-outbox:failed` | LIST | Events outbox publisher | Operators | Bounded DLQ recording the task ID, Redis payload key and type, and serialized payload when available |
 
 ### Concurrent safety
 

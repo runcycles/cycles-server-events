@@ -403,6 +403,8 @@ class WebhookUrlGuardTest {
         assertThat(guard.matchesGlob("https://api.example.test:8443/hooks/item", rule)).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test:8443/hooks/item", "https://*.example.test:8443/hooks/*")).isTrue();
         assertThat(guard.matchesGlob("https://[2001:db8::1]/", "https://[2001:db8::1]/*")).isTrue();
+        assertThat(guard.matchesGlob("https://[2001:db8::1]/hooks/item", "https://*/hooks/*")).isTrue();
+        assertThat(guard.matchesGlob("https://[2001:db8::1]:8443/hooks/item", "https://*/hooks/*")).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/", "https://api.example.test:invalid/")).isFalse();
         assertThat(guard.matchesGlob("https://elsewhere.test/hooks/item", rule)).isFalse();
         assertThat(guard.matchesGlob("https://api.example.test/hooks/nested/item", rule)).isTrue();

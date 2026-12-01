@@ -27,6 +27,7 @@ public class Delivery {
     private String deliveryId;
 
     @JsonProperty("subscription_id")
+    @With
     private String subscriptionId;
 
     @JsonProperty("event_id")
