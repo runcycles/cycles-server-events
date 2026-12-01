@@ -449,6 +449,11 @@ For the cutover from 0.1.25.27 or earlier, stop all legacy workers before starti
 
 Before starting the new workers, verify that their Redis ACL permits access to `dispatch:send:*`, `dispatch:sending*`, `dispatch:ordering:*` and `dispatch:recovery:staged`, including `EVALSHA` and `EVAL` for ready polling, `ZPOPMAX` for recovery and `TYPE` for inspecting quarantined records. Recovery scans and restores up to 1,000 claims per pass. Inspect `ZCARD dispatch:recovery:staged` alongside `LLEN dispatch:processing` during recovery. New claims resume once both are empty.
 
+When a terminal delivery was retargeted after HTTP, recovery may need `ZSCORE`,
+`ZCARD`, `ZADD` and `ZREM` on its two `deliveries:{subscription_id}` history
+indexes. A denied write leaves the checkpoint available for recovery after the
+worker's Redis permissions are restored.
+
 The worker uses `dispatch:send:overflow:{fifoKey}` for arrivals during tenant or subscription list repair. The worker ACL needs `RENAME` to promote this list after the restored list drains. Workers upgrading with active subscription queues from PR #189 builds through `27e0a4c` also need temporary access to `dispatch:overflow:dispatch:send:order:subscription:*` to adopt those queues. Restore any tenant lists under repair before switching from those builds so their original positions are available to the new lane index. Draining the previous build before switching also completes the migration.
 
 If an in-flight send stays stale, inspect its entry in `dispatch:send:members` and the head of the referenced tenant list. Recovery retains the claim when it cannot identify that head. Restore the original membership and tenant list before retrying recovery.
@@ -547,8 +552,9 @@ attempts have stopped.
 ### Symptom: dispatcher meta-event in the DLQ
 
 1. Inspect `LRANGE dispatcher:event-outbox:failed 0 10`. Each entry is a JSON
-   wrapper containing `task_id` and the original serialized `payload` (empty if
-   the payload had already disappeared).
+   wrapper containing `task_id` and `payload`. New entries also record `payload_key`
+   and `payload_type`. A missing or non-string key has an empty payload. Recover
+   its task contents from a trusted source before replay.
 2. Fix the serialization or Redis event-save failure. The default retry budget
    is 100 attempts and the DLQ retains the newest 10000 entries.
 3. Replay a repaired task by restoring

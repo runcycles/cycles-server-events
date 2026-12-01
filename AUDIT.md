@@ -1,5 +1,11 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## Terminal delivery writes, outbox quarantine and IPv6 allowlists
+
+Terminal failure and success scripts check their Redis inputs before writing. On Redis 7 and later they check permission for each planned write, including the optional auto-disable alert. The scripts clear the terminal receipt last. When a delivery was retargeted after HTTP, the final row identifies the subscription that answered, and any moved history index entry returns to that subscription with its original score.
+
+Outbox quarantine records the task ID, payload key and Redis type when the payload cannot be read as a string. A host wildcard now covers an IPv6 literal under the same scheme, port and path rules as the admin service.
+
 ## 2026-11-30 — Release preparation for 0.1.25.31
 
 The Maven revision, version example and load-test image default are aligned at 0.1.25.31. The release includes PR #195 and PR #196. It ships with `cycles-server-admin` 0.1.25.57, whose `WebhookUrlValidator` applies the same per-component allowlist rules (admin PR #271). Before the release, `mvn -B verify -Pintegration-tests` passed 759 tests at 98.00% line and 96.09% branch coverage.

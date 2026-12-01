@@ -1452,6 +1452,48 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"outbox", "health"})
+    void refusedTerminalWriteKeepsTheReceiptAndRecoveryAccountsExactlyOnce(String deniedWrite) throws Exception {
+        try (var db = pool.getResource()) {
+            var recovery = new TerminalRecovery(db, 503, false);
+            var webhook = (ObjectNode)mapper.readTree(recovery.webhook);
+            webhook.put("consecutive_failures", 10);
+            db.set("webhook:sub", mapper.writeValueAsString(webhook));
+            var claim = recovery.claim();
+            var row = recovery.store.findById("del");
+            var receipt = row.getTerminalHealth();
+
+            if (deniedWrite.equals("outbox")) {
+                db.aclSetUser("terminal-test", "on", ">fixture", "+@all", "~*", "-zadd");
+            } else {
+                // Allow EVAL for every key and SET for outbox/delivery keys, but deny SET on the subscription.
+                db.aclSetUser("terminal-test", "on", ">fixture", "+@all", "~*", "-set", "(+set ~dispatcher:* ~delivery:*)");
+            }
+            var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user("terminal-test").password("fixture").build();
+            try (var restricted = new JedisPool(new redis.clients.jedis.HostAndPort(REDIS.getHost(), REDIS.getMappedPort(6379)), config)) {
+                var repository = new SubscriptionRepository(restricted, mapper, new CryptoService("", true));
+                assertThatThrownBy(() -> repository.finalizeDeliveryFailure("sub", claim, row, row.getCompletedAt(),
+                        receipt.disableAfter(), receipt.disabled(), receipt.failed(), true)).isInstanceOf(IllegalStateException.class);
+            } finally {
+                db.aclDelUser("terminal-test");
+            }
+            assertThat(db.get("delivery:del")).isEqualTo(row.getCheckpointSnapshot());
+            assertThat(mapper.readTree(db.get("webhook:sub"))).isEqualTo(webhook);
+            assertThat(db.exists(EventRepository.dispatcherOutboxTaskKey(receipt.failed().taskId()))).isFalse();
+            assertThat(db.zcard(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY)).isZero();
+
+            assertThat(recovery.queue.ack(claim, recovery.handler.handle(claim))).isTrue();
+            assertThat(recovery.store.findById("del").getTerminalHealth()).isNull();
+            var health = mapper.readTree(db.get("webhook:sub"));
+            assertThat(health.path("consecutive_failures").asInt()).isEqualTo(11);
+            assertThat(health.path("status").asText()).isEqualTo("DISABLED");
+            assertThat(db.exists("event:" + receipt.failed().event().getEventId())).isTrue();
+            assertThat(db.exists("event:" + receipt.disabled().event().getEventId())).isTrue();
+            org.mockito.Mockito.verify(recovery.transport).deliver(any(), any(), anyString(), any(), any());
+        }
+    }
+
     @Test
     void legacyReceiptHonorsItsStagedEventAndNormalizesItsThreshold() throws Exception {
         try (var db = pool.getResource()) {
@@ -1480,11 +1522,18 @@ class RedisAtomicityIntegrationTest {
             row.put("subscription_id", "replacement");
             db.set("delivery:del", mapper.writeValueAsString(row));
             db.set("webhook:replacement", recovery.webhook.replace("\"sub\"", "\"replacement\""));
+            db.zadd("deliveries:replacement", 123, "del");
+            db.zadd("deliveries:replacement", 124, "other");
+            // Some retargets leave the original admin index entry in place.
+            if (code == 503) db.zadd("deliveries:sub", 121, "del");
 
             recovery.reconcile();
 
             var stored = recovery.store.findById("del");
-            assertThat(stored.getSubscriptionId()).isEqualTo("replacement");
+            assertThat(stored.getSubscriptionId()).isEqualTo("sub");
+            assertThat(db.zscore("deliveries:replacement", "del")).isNull();
+            assertThat(db.zscore("deliveries:replacement", "other")).isEqualTo(124.0);
+            assertThat(db.zscore("deliveries:sub", "del")).isEqualTo(code == 503 ? 121.0 : 123.0);
             assertThat(stored.getStatus()).isEqualTo(code == 200 ? DeliveryStatus.SUCCESS : DeliveryStatus.FAILED);
             // Health belongs to the endpoint that answered, not to the new target.
             assertThat(mapper.readTree(db.get("webhook:sub")).has(code == 200 ? "last_success_at" : "last_failure_at")).isTrue();
@@ -1962,8 +2011,9 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
-    @Test
-    void poisonOutboxTaskMovesToBoundedDeadLetterQueue() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"string", "list"})
+    void poisonOutboxTaskMovesToBoundedDeadLetterQueue(String payloadType) throws Exception {
         String taskId = "outbox-poison";
         String malformedTask = "{not-json";
         try (Jedis jedis = pool.getResource()) {
@@ -1972,7 +2022,9 @@ class RedisAtomicityIntegrationTest {
                     EventRepository.dispatcherOutboxTaskKey(taskId),
                     "dispatcher:event-outbox:lock:" + taskId,
                     "dispatcher:event-outbox:attempts");
-            jedis.set(EventRepository.dispatcherOutboxTaskKey(taskId), malformedTask);
+            String key = EventRepository.dispatcherOutboxTaskKey(taskId);
+            if (payloadType.equals("string")) jedis.set(key, malformedTask);
+            else jedis.rpush(key, malformedTask);
             jedis.zadd(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY,
                     System.currentTimeMillis() - 1, taskId);
         }
@@ -1982,13 +2034,16 @@ class RedisAtomicityIntegrationTest {
                 events, new CyclesMetrics(registry, false), 10, 30_000, 1_000, 1, 10);
 
         publisher.publishDue();
+        publisher.publishDue(); // the quarantined task must stay out of the next batch
 
         try (Jedis jedis = pool.getResource()) {
             List<String> failed = jedis.lrange(EventRepository.DISPATCHER_OUTBOX_FAILED_KEY, 0, -1);
             assertThat(failed).hasSize(1);
             JsonNode deadLetter = mapper.readTree(failed.getFirst());
             assertThat(deadLetter.path("task_id").asText()).isEqualTo(taskId);
-            assertThat(deadLetter.path("payload").asText()).isEqualTo(malformedTask);
+            assertThat(deadLetter.path("payload").asText()).isEqualTo(payloadType.equals("string") ? malformedTask : "");
+            assertThat(deadLetter.path("payload_type").asText()).isEqualTo(payloadType);
+            assertThat(deadLetter.path("payload_key").asText()).isEqualTo(EventRepository.dispatcherOutboxTaskKey(taskId));
             assertThat(jedis.exists(EventRepository.dispatcherOutboxTaskKey(taskId))).isFalse();
             assertThat(jedis.zscore(EventRepository.DISPATCHER_OUTBOX_PENDING_KEY, taskId)).isNull();
             assertThat(jedis.hexists("dispatcher:event-outbox:attempts", taskId)).isFalse();

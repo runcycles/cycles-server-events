@@ -445,8 +445,8 @@ class SubscriptionRepositoryTest {
         for (int i = 0; i < 3; i++) {
             assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isFalse();
         }
-        assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success),
-                success.withTerminalHealth(differentTarget), success.getCompletedAt()).applied()).isFalse();
+        assertThatThrownBy(() -> repository.finalizeDeliverySuccess("sub-1", claimFor(success),
+                success.withTerminalHealth(differentTarget), success.getCompletedAt())).isInstanceOf(IllegalArgumentException.class);
         assertThat(repository.finalizeDeliverySuccess("sub-1", claimFor(success), success, success.getCompletedAt()).applied()).isTrue();
         verify(jedis).eval(anyString(), anyList(), anyList());
     }

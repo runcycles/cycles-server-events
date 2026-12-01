@@ -310,7 +310,7 @@ public class WebhookUrlGuard {
             boolean openTail = path.endsWith("*");
             String queryPattern = rule.getRawQuery() == null && openTail ? "*" : rule.getRawQuery();
             String fragmentPattern = rule.getRawFragment() == null && openTail ? "*" : rule.getRawFragment();
-            return glob(target.getHost(), hostPattern, "[^/@:?#]*")
+            return glob(target.getHost(), hostPattern, ".*")
                     && glob(Integer.toString(port), portPattern, "[0-9]*")
                     && glob(target.getRawPath(), path, ".*")
                     && optionalGlob(target.getRawQuery(), queryPattern)

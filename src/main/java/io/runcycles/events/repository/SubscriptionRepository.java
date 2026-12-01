@@ -45,41 +45,71 @@ public class SubscriptionRepository {
             end
             """;
 
-    private static final String FINALIZE_DELIVERY_FAILURE_LUA = """
+    // Redis Lua isolates commands but does not roll back earlier writes on an error.
+    // Validate every sorted-set destination and every required command before publishing anything.
+    private static final String TERMINAL_WRITES_LUA = """
+            local writes = {}
+            local function write(...)
+              table.insert(writes, {...})
+            end
+            local function restore_history(source, contacted, id)
+              if source then
+                local score = redis.call('ZSCORE', source, id)
+                if score then
+                  redis.call('ZCARD', contacted)
+                  write('ZADD', contacted, 'NX', score, id)
+                  write('ZREM', source, id)
+                end
+              end
+            end
+            local function commit()
+              -- Redis 7+ enforces the caller's ACL on individual script commands.
+              if redis.acl_check_cmd then
+                for _, command in ipairs(writes) do
+                  if not redis.acl_check_cmd(unpack(command)) then
+                    error('NOPERM terminal finalization requires ' .. command[1])
+                  end
+                end
+              end
+              for _, command in ipairs(writes) do redis.call(unpack(command)) end
+            end
+            """;
+
+    private static final String FINALIZE_DELIVERY_FAILURE_LUA = TERMINAL_WRITES_LUA + """
             if redis.call('HGET', KEYS[6], ARGV[13]) ~= ARGV[14] then return -3 end
             local delivery = redis.call('GET', KEYS[1])
             if not delivery then return -2 end
             if delivery ~= ARGV[1] then return 0 end
             """ + CHECK_HEALTH_SNAPSHOT_LUA + """
-            redis.call('ZCARD', KEYS[4]) -- validate the outbox before committing a terminal state
-            redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+            redis.call('ZCARD', KEYS[4])
+            restore_history(KEYS[7], KEYS[8], ARGV[13])
             if ARGV[15] ~= 'staged' then
-              redis.call('SET', KEYS[3], ARGV[5], 'NX')
-              redis.call('ZADD', KEYS[4], ARGV[6], ARGV[7])
+              write('SET', KEYS[3], ARGV[5], 'NX')
+              write('ZADD', KEYS[4], ARGV[6], ARGV[7])
             end
-            if ARGV[3] == '1' then
-              redis.call('SET', KEYS[2], ARGV[8], 'KEEPTTL')
-              if ARGV[9] == '1' then
-                redis.call('SET', KEYS[5], ARGV[10], 'NX')
-                redis.call('ZADD', KEYS[4], ARGV[11], ARGV[12])
-                return 2
-              end
-              return 1
+            if ARGV[9] == '1' then
+              write('SET', KEYS[5], ARGV[10], 'NX')
+              write('ZADD', KEYS[4], ARGV[11], ARGV[12])
             end
+            if ARGV[3] == '1' then write('SET', KEYS[2], ARGV[8], 'KEEPTTL') end
+            write('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+            commit()
+            if ARGV[9] == '1' then return 2 end
+            if ARGV[3] == '1' then return 1 end
             return 3
             """;
 
-    private static final String FINALIZE_DELIVERY_SUCCESS_LUA = """
+    private static final String FINALIZE_DELIVERY_SUCCESS_LUA = TERMINAL_WRITES_LUA + """
             if redis.call('HGET', KEYS[3], ARGV[6]) ~= ARGV[7] then return -3 end
             local delivery = redis.call('GET', KEYS[1])
             if not delivery then return -2 end
             if delivery ~= ARGV[1] then return 0 end
             """ + CHECK_HEALTH_SNAPSHOT_LUA + """
-            redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
-            if ARGV[3] == '1' then
-              redis.call('SET', KEYS[2], ARGV[5], 'KEEPTTL')
-              return 1
-            end
+            restore_history(KEYS[4], KEYS[5], ARGV[6])
+            if ARGV[3] == '1' then write('SET', KEYS[2], ARGV[5], 'KEEPTTL') end
+            write('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+            commit()
+            if ARGV[3] == '1' then return 1 end
             return 2
             """;
 
@@ -174,7 +204,7 @@ public class SubscriptionRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String deliveryKey = "delivery:" + failedDelivery.getDeliveryId();
             String subscriptionKey = "webhook:" + subscriptionId;
-            String failedDeliveryJson = objectMapper.writeValueAsString(failedDelivery.withTerminalHealth(null));
+            String failedDeliveryJson = objectMapper.writeValueAsString(failedDelivery.withTerminalHealth(null).withSubscriptionId(subscriptionId));
             String deliveryTaskJson = objectMapper.writeValueAsString(deliveryFailedEventTask);
             for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
                 String currentDelivery = jedis.get(deliveryKey);
@@ -217,13 +247,13 @@ public class SubscriptionRepository {
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
 
-                java.util.List<String> keys = java.util.List.of(
+                java.util.List<String> keys = withHistoryIndexes(failedDelivery, subscriptionId, java.util.List.of(
                         deliveryKey,
                         subscriptionKey,
                         EventRepository.dispatcherOutboxTaskKey(deliveryFailedEventTask.taskId()),
                         EventRepository.DISPATCHER_OUTBOX_PENDING_KEY,
                         EventRepository.dispatcherOutboxTaskKey(disableEventTask.taskId()),
-                        claim.ownerKey());
+                        claim.ownerKey()));
                 java.util.List<String> args = java.util.List.of(
                         currentDelivery,
                         failedDeliveryJson,
@@ -285,7 +315,7 @@ public class SubscriptionRepository {
         try (Jedis jedis = jedisPool.getResource()) {
             String deliveryKey = "delivery:" + successfulDelivery.getDeliveryId();
             String subscriptionKey = "webhook:" + subscriptionId;
-            String successfulDeliveryJson = objectMapper.writeValueAsString(successfulDelivery.withTerminalHealth(null));
+            String successfulDeliveryJson = objectMapper.writeValueAsString(successfulDelivery.withTerminalHealth(null).withSubscriptionId(subscriptionId));
             for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
                 String currentDelivery = jedis.get(deliveryKey);
                 if (currentDelivery == null) {
@@ -305,8 +335,8 @@ public class SubscriptionRepository {
                     updatedSubscription = objectMapper.writeValueAsString(sub);
                 }
                 Object result = jedis.eval(FINALIZE_DELIVERY_SUCCESS_LUA,
-                        java.util.List.of(deliveryKey, subscriptionKey,
-                                claim.ownerKey()),
+                        withHistoryIndexes(successfulDelivery, subscriptionId, java.util.List.of(deliveryKey, subscriptionKey,
+                                claim.ownerKey())),
                         java.util.List.of(currentDelivery, successfulDeliveryJson,
                                 snapshot.mode(),
                                 snapshot.raw(),
@@ -426,11 +456,18 @@ public class SubscriptionRepository {
         return true;
     }
 
+    private static java.util.List<String> withHistoryIndexes(Delivery delivery, String contacted, java.util.List<String> keys) {
+        if (contacted.equals(delivery.getSubscriptionId())) return keys;
+        var indexed = new java.util.ArrayList<>(keys);
+        indexed.add("deliveries:" + delivery.getSubscriptionId());
+        indexed.add("deliveries:" + contacted);
+        return indexed;
+    }
+
     /** A recovered receipt finalizes the subscription it names, even after the row was retargeted. */
     private static boolean finalizesSubscription(String subscriptionId, Delivery delivery) {
-        if (subscriptionId.equals(delivery.getSubscriptionId())) return true;
         var receipt = delivery.getTerminalHealth();
-        return receipt != null && subscriptionId.equals(receipt.subscriptionId());
+        return subscriptionId.equals(receipt == null ? delivery.getSubscriptionId() : receipt.subscriptionId());
     }
 
     private static boolean validClaimFor(ClaimedDelivery claim, String deliveryId) {
