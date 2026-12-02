@@ -29,6 +29,7 @@ if staged == 'set' and redis.call('SISMEMBER', 'dispatch:recovery:staged', id) =
 if staged == 'hash' and redis.call('HEXISTS', 'dispatch:recovery:staged', id) == 1 then return nil end
 if staged == 'string' then return nil end
 -- Pending first: if that write is rejected, nothing changed and a rerun retries.
-redis.call('LPUSH', 'dispatch:pending', id)
+-- RPUSH puts it at the consuming end, ahead of any pending backlog.
+redis.call('RPUSH', 'dispatch:pending', id)
 redis.call('SADD', 'dispatch:send:readmitting', id)
 return id

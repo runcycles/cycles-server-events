@@ -127,12 +127,18 @@ class RedisAtomicityIntegrationTest {
         }
     }
 
-    /** A pool whose user may run every command except LPUSH. */
-    private JedisPool withoutLpush() {
+    /** A pool whose user may run every command except RPUSH. */
+    private JedisPool withoutRpush() {
+        return without("rpush");
+    }
+
+    /** A pool whose user may run every command except the given one. */
+    private JedisPool without(String command) {
+        String user = "no-" + command;
         try (var admin = pool.getResource()) {
-            admin.aclSetUser("no-lpush", "reset", "on", ">fixture", "~*", "&*", "+@all", "-lpush");
+            admin.aclSetUser(user, "reset", "on", ">fixture", "~*", "&*", "+@all", "-" + command);
         }
-        var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user("no-lpush").password("fixture").build();
+        var config = redis.clients.jedis.DefaultJedisClientConfig.builder().user(user).password("fixture").build();
         return new JedisPool(new redis.clients.jedis.HostAndPort(REDIS.getHost(), REDIS.getMappedPort(6379)), config);
     }
 
@@ -220,9 +226,9 @@ class RedisAtomicityIntegrationTest {
                 throw new java.io.UncheckedIOException(e);
             }
             // A rejected publication leaves no marker, so a rerun can still repair.
-            try (var denied = withoutLpush(); var limited = denied.getResource()) {
+            try (var denied = withoutRpush(); var limited = denied.getResource()) {
                 assertThatThrownBy(() -> limited.eval(repair, List.of("dispatch:ordering:tenant:one"), List.of()))
-                        .isInstanceOf(JedisDataException.class).hasMessageContaining("'lpush'");
+                        .isInstanceOf(JedisDataException.class).hasMessageContaining("'rpush'");
             }
             assertThat(db.sismember("dispatch:send:readmitting", "follower")).isFalse();
             assertThat(db.exists("dispatch:pending")).isFalse();
@@ -241,6 +247,270 @@ class RedisAtomicityIntegrationTest {
             assertThat(queue.claimPending(1)).isNull();
             assertThat(queue.claimReady()).isNull();
             assertThat(db.keys("dispatch:ordering:tenant:*")).isEmpty();
+        }
+    }
+
+    @Test
+    void retriesHoldingTheirPlaceAreAdmittedAheadOfNewIngressInDueOrder() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            // Two heads defer before HTTP and keep their order entries; they hold no lane.
+            for (String id : List.of("held-first", "held-later")) {
+                admit(queue, db, id, "sub-" + id, "tenant-" + id);
+                var head = queue.claimReady();
+                assertThat(head.deliveryId()).isEqualTo(id);
+                assertThat(queue.waitForTenantPredecessor(head, "tenant-" + id, pending)).isFalse();
+                assertThat(queue.deferOwned(head)).isTrue();
+                assertThat(db.hexists(DeliveryQueueRepository.SEND_SUBSCRIPTIONS, "order:" + id)).isTrue();
+            }
+            db.lpush("dispatch:pending", "fresh-1", "fresh-2");
+            db.zadd("dispatch:retry", 3, "held-later");
+            db.zadd("dispatch:retry", 2, "dispatched");
+            db.zadd("dispatch:retry", 1, "held-first");
+            assertThat(queue.popRetryReady(10, 10)).containsExactly("held-first", "dispatched", "held-later");
+            // A dispatched retry holds no position and joins behind earlier ingress.
+            for (String id : List.of("held-first", "held-later", "fresh-1", "fresh-2", "dispatched")) {
+                var claim = queue.claimPending(1);
+                assertThat(claim.deliveryId()).isEqualTo(id);
+                if (id.startsWith("held")) {
+                    queue.enqueueForSend(claim, "tenant-" + id);
+                } else {
+                    assertThat(queue.ack(claim)).isTrue();
+                }
+            }
+        }
+    }
+
+    @Test
+    void rejectedRetryPromotionLeavesTheBatchScheduled() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "held", "sub-held", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            db.zadd("dispatch:retry", 1, "held");
+            db.zadd("dispatch:retry", 2, "dispatched");
+            try (var denied = withoutRpush()) {
+                assertThatThrownBy(() -> new DeliveryQueueRepository(denied).popRetryReady(10, 10))
+                        .isInstanceOf(JedisDataException.class).hasMessageContaining("'rpush'");
+            }
+            // The marker is written first, so the retry stays scheduled and a later poll
+            // publishes it once, behind earlier work.
+            assertThat(db.zrange("dispatch:retry", 0, -1)).containsExactly("held", "dispatched");
+            assertThat(db.exists("dispatch:pending")).isFalse();
+            assertThat(db.smembers("dispatch:send:readmitting")).containsExactly("held");
+            assertThat(queue.popRetryReady(10, 10)).containsExactly("held", "dispatched");
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("dispatched", "held");
+        }
+    }
+
+    @Test
+    void partiallyRejectedRetryPromotionHandsEachRetryOffOnce() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "held", "sub-held", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            db.zadd("dispatch:retry", 1, "held");
+            db.zadd("dispatch:retry", 2, "dispatched");
+            // The front handoff succeeds; the back publication is rejected on every poll.
+            try (var denied = without("lpush")) {
+                var limited = new DeliveryQueueRepository(denied);
+                for (int poll = 0; poll < 2; poll++) {
+                    assertThatThrownBy(() -> limited.popRetryReady(10, 10))
+                            .isInstanceOf(JedisDataException.class).hasMessageContaining("'lpush'");
+                }
+            }
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("held");
+            assertThat(db.zrange("dispatch:retry", 0, -1)).containsExactly("dispatched");
+            assertThat(db.smembers("dispatch:send:readmitting")).containsExactlyInAnyOrder("held", "dispatched");
+            assertThat(queue.popRetryReady(10, 10)).containsExactly("dispatched");
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("dispatched", "held");
+        }
+    }
+
+    @Test
+    void wakeupForAFollowerStillSendingJoinsBehindEarlierIngress() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            db.lpush("dispatch:pending", "fresh");
+            // The follower still owns its send lane, so its wakeup keeps FIFO order.
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower", "fresh");
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower", "fresh");
+            var fresh = queue.claimPending(1);
+            assertThat(fresh.deliveryId()).isEqualTo("fresh");
+            assertThat(queue.ack(fresh)).isTrue();
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var send = queue.claimReady();
+            assertThat(send.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(send, "one", pending)).isFalse();
+            assertThat(queue.ack(send)).isTrue();
+            assertThat(queue.claimPending(1)).isNull();
+        }
+    }
+
+    @Test
+    void aSecondPublicationOfAFrontReadmissionJoinsBehindEarlierWork() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            // The follower is also deferred, as after a lost reply to its predecessor check.
+            assertThat(queue.deferOwned(follower)).isTrue();
+            db.zadd("dispatch:retry", 1, "head");
+            db.zadd("dispatch:retry", 2, "follower");
+            assertThat(queue.popRetryReady(1, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            db.lpush("dispatch:pending", "fresh");
+            // The wakeup sees the follower's scheduled retry, and the retry poll sees the
+            // readmission in flight, so neither copy takes priority over earlier work.
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(queue.popRetryReady(2, 10)).containsExactly("follower");
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower", "follower", "fresh");
+        }
+    }
+
+    @Test
+    void wakeupForAFollowerWithACopyInAdmissionJoinsBehindEarlierWork() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            // A duplicate ingress copy of the follower is mid-admission when it is woken.
+            db.lpush("dispatch:pending", "follower");
+            var duplicate = queue.claimPending(1);
+            assertThat(duplicate.deliveryId()).isEqualTo("follower");
+            db.lpush("dispatch:pending", "fresh");
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower", "fresh");
+        }
+    }
+
+    @Test
+    void wakeupForAFollowerWithACopyStillPendingJoinsBehindEarlierWork() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            queue.enqueueForSend(queue.claimPending(1), "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            // A duplicate ingress copy of the follower is still pending when it is woken.
+            db.lpush("dispatch:pending", "follower");
+            db.lpush("dispatch:pending", "fresh");
+            assertThat(queue.ack(resumed)).isTrue();
+            assertThat(db.lrange("dispatch:pending", 0, -1)).containsExactly("follower", "fresh", "follower");
+        }
+    }
+
+    @Test
+    void reroutedDeliveriesKeepTheirAdmissionOrder() {
+        var queue = new DeliveryQueueRepository(pool);
+        try (var db = pool.getResource()) {
+            admit(queue, db, "a", "sub-a", "one");
+            admit(queue, db, "b", "sub-b", "one");
+            // Both rows move to a new subscription before either sends.
+            db.set("delivery:a", "{\"subscription_id\":\"sub-new\"}");
+            db.set("delivery:b", "{\"subscription_id\":\"sub-new\"}");
+            var first = queue.claimReady();
+            assertThat(first.deliveryId()).isEqualTo("a");
+            assertThat(queue.requeueChangedTarget(first)).isTrue();
+            var second = queue.claimReady();
+            assertThat(second.deliveryId()).isEqualTo("b");
+            assertThat(queue.requeueChangedTarget(second)).isTrue();
+            db.lpush("dispatch:pending", "fresh");
+            for (String id : List.of("a", "b")) {
+                var admission = queue.claimPending(1);
+                assertThat(admission.deliveryId()).isEqualTo(id);
+                queue.enqueueForSend(admission, "one");
+            }
+            for (String id : List.of("a", "b")) {
+                var send = queue.claimReady();
+                assertThat(send.deliveryId()).isEqualTo(id);
+                assertThat(send.subscriptionId()).isEqualTo("sub-new");
+                assertThat(queue.ack(send)).isTrue();
+            }
+            assertThat(queue.claimPending(1).deliveryId()).isEqualTo("fresh");
+        }
+    }
+
+    @Test
+    void wokenTenantSuccessorIsAdmittedAheadOfNewIngress() {
+        var queue = new DeliveryQueueRepository(pool);
+        var pending = Delivery.builder().status(DeliveryStatus.PENDING).build();
+        try (var db = pool.getResource()) {
+            admit(queue, db, "head", "sub-head", "one");
+            admit(queue, db, "follower", "sub-follower", "one");
+            var head = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(head, "one", pending)).isFalse();
+            assertThat(queue.deferOwned(head)).isTrue();
+            var follower = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(follower, "one", pending)).isTrue();
+            assertThat(queue.ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN)).isTrue();
+            db.lpush("dispatch:pending", "fresh-1", "fresh-2");
+
+            // The resumed head is admitted ahead of the backlog, then wakes its follower.
+            assertThat(queue.popRetryReady(Long.MAX_VALUE, 1)).containsExactly("head");
+            var retry = queue.claimPending(1);
+            assertThat(retry.deliveryId()).isEqualTo("head");
+            queue.enqueueForSend(retry, "one");
+            var resumed = queue.claimReady();
+            assertThat(queue.waitForTenantPredecessor(resumed, "one", pending)).isFalse();
+            assertThat(queue.ack(resumed)).isTrue();
+            var woken = queue.claimPending(1);
+            assertThat(woken.deliveryId()).isEqualTo("follower");
+            queue.enqueueForSend(woken, "one");
+            var send = queue.claimReady();
+            assertThat(send.deliveryId()).isEqualTo("follower");
+            assertThat(queue.waitForTenantPredecessor(send, "one", pending)).isFalse();
+            assertThat(queue.ack(send)).isTrue();
+            assertThat(queue.claimPending(1).deliveryId()).isEqualTo("fresh-1");
         }
     }
 
@@ -264,8 +534,8 @@ class RedisAtomicityIntegrationTest {
             assertThat(queue.ack(resumed)).isTrue();
             assertThat(queue.enqueueForSend(queue.claimPending(1), "one")).isFalse();
 
-            // Reads and SADD are allowed; only the pending publication is rejected.
-            try (var denied = withoutLpush()) {
+            // Reads and SADD are allowed; only the pending publication (LPUSH) is rejected.
+            try (var denied = without("lpush")) {
                 assertThatThrownBy(() -> new DeliveryQueueRepository(denied).ack(follower, DeliveryQueueRepository.TenantPosition.RETAIN))
                         .isInstanceOf(JedisDataException.class).hasMessageContaining("'lpush'");
             }
@@ -2637,6 +2907,8 @@ class RedisAtomicityIntegrationTest {
             jedis.set("delivery:" + head, "{bad-json");
             jedis.lpush("dispatch:pending", "ready-other-tenant");
             assertThat(deliveries.deadLetterCorruptOwned(retry, 10)).isTrue();
+            // A legacy-only follower has no subscription order entry, so it keeps
+            // its FIFO place behind earlier ingress (#205).
             var unrelated = deliveries.claimPending(1);
             assertThat(unrelated.deliveryId()).isEqualTo("ready-other-tenant");
             assertThat(deliveries.ack(unrelated)).isTrue();
