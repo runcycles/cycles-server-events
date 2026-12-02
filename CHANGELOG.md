@@ -29,6 +29,7 @@ breaking.
 ### Changed
 
 - Release images are published for `linux/amd64` and `linux/arm64`. The version and `latest` tags are multi-platform indexes; per-platform `VERSION-amd64` and `VERSION-arm64` tags are also published. Each platform passes its own Trivy scan before anything is pushed.
+- A delivery that returns to admission while still holding its ordering position is now admitted before new ingress instead of after it. This covers a parked tenant delivery woken by its predecessor, a resumed pre-send deferral or retry, and a recovered send, when the delivery already has a subscription order entry and no other copy of it is queued or being admitted. A burst of new events no longer delays that tenant, or other tenants waiting on the subscriptions it heads. Retargeted deliveries, retries that were already sent, and deliveries queued by a version before per-tenant dispatch still join behind new ingress, which keeps their order. (#205)
 
 ### Fixed
 

@@ -1,5 +1,72 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-01 — Readmissions go ahead of new ingress (#205)
+
+**Symptom.** Every `RandomizedDispatchOrderIntegrationTest` run had one fleet-wide gap of 19–39 s starting 1–3 s in, with no delivery succeeding for any tenant. The stall watchdog showed retargeted and retried heads in `dispatch:pending` behind about 357 entries not yet admitted for the first time. Admission ran at roughly 25 per second.
+
+**Cause.** `dispatch:pending` is consumed from the right (`BLMOVE ... RIGHT`), and admin ingress `LPUSH`es new deliveries on the left. Every readmission also `LPUSH`ed, so a readmitted delivery waited behind the whole backlog. That matters for readmissions that still hold an ordering position: a woken tenant successor, a resumed pre-send deferral, a pre-send retry, and the #203 rewake. Each keeps its tenant FIFO, send lane or resume marker, so its tenant, and every subscription order list it heads, waits for it. Stale-processing recovery and `returnAdmissionToFront` already restored entries to the right.
+
+**Fix.** A readmission goes to the consuming end (`RPUSH`) only when it holds its place and is the only copy of the delivery in the admission pipeline. One Lua function, `front_eligible`, is shared by the three worker scripts that can publish to the front. The standalone repair script applies equivalent guards of its own. The function requires:
+
+- a subscription order entry (`order:{id}` in `dispatch:sending:subscriptions`)
+- no send lane (`dispatch:send:members`) and no send claim (`dispatch:sending:claim_owner`)
+- no other readmission in flight (`dispatch:send:readmitting`)
+- no copy staged by recovery (`dispatch:recovery:staged`), mid-admission (`dispatch:processing`, read directly to cover the moment between `BLMOVE` and claim registration) or already in `dispatch:pending`
+- for a wakeup, also no scheduled retry (`dispatch:retry`)
+
+Such a delivery holds its place. Its tenant, and every subscription order list it heads, wait for it, and admission registers no new positions for it: it joins its own `dispatch:send:resume:{id}` lane. Every front publisher adds the readmitting marker, and admission clears it, so at most one front copy of a delivery exists at a time. A second publication (a wakeup and a due retry, or a repeated poll) joins behind earlier work. Any other copy, whether pending, staged or mid-admission, could change the delivery's state before the front copy is consumed: it could clear the marker or be rerouted. So any other copy also disqualifies the front.
+
+Paths that can publish to the front:
+
+- `advance_head` successor wakeups for a parked follower
+- the retry batch. Within one poll, front retries are pushed in reverse so the earliest due is admitted first.
+- the stale-send ingress restore of a detached resume
+- `tools/repair/readmit-stranded-tenant-head.lua` (requires a resume marker and no readmission or retry)
+
+Paths that keep the back (`LPUSH`), as before:
+
+- retargets (`REROUTE`) and dispatched retries, which take new positions on admission
+- retries or successors that still own a send lane
+- legacy-only tenant FIFO members without an order entry, which are ordered on a shared subscription only by admission order
+- the #203 `RETAIN` rewake. It is published before the same script removes the lane, so a later failure in that script must not leave a priority copy next to a live lane. It is rare, so its latency does not matter.
+
+The retry batch hands each retry off completely (marker, publication, removal from `dispatch:retry`) before the next, in the same order as before this change. A rejected write leaves that retry scheduled with its marker, so a later poll publishes it once, behind earlier work.
+
+Partial-write cases assume the documented worker ACL. Stale-processing recovery already `RPUSH`es to `dispatch:pending`, so a worker that may `LPUSH` but not `RPUSH` there, or may not write the hashes and sets it already uses, is misconfigured.
+
+Codex review shaped the rule over six rounds:
+
+1. **Every readmission to the front.** Rejected. Two retargets were admitted last-in first-out. A promoted dispatched retry could overtake a partially admitted delivery replayed by `returnAdmissionToFront`, leaving the two in opposite orders in the subscription FIFO and the tenant lane, with neither able to send.
+2. **Tenant FIFO membership or a send lane as the test.** Rejected. An inherited-lane retry could be claimed through a replayed ready hint and rerouted while its front copy remained. Two legacy-only retries on one subscription could swap first attempts.
+3. **An order entry and no send lane.** Not enough: a successor woken while still sending got a front copy that could outlive its lane.
+4. **One front copy per delivery.** A wakeup and a due retry for the same delivery, as after a lost reply, could otherwise both publish front copies. The second one could run after the first rerouted, and take new positions ahead of a replay.
+5. **No copy mid-admission.** A duplicate ingress copy being admitted when the wakeup fired could clear the marker, be rerouted, and leave the front copy to take new positions ahead of an earlier retarget.
+6. **Only copy in the pipeline.** Adopted. A duplicate still in pending, or staged by recovery, could run after the front copy rerouted the delivery, and take new positions ahead of an earlier retarget. All conditions now live in one function.
+
+**Trade-off.** New ingress waits while front readmissions are queued. Across polls and replicas, front readmissions follow push order rather than due order. This does not change delivery order, because each one already has its subscription order entry and tenant position. Their volume is bounded by tenant handoffs, due pre-send retries (`dispatch.retry.batch-size` per poll, 100 by default) and recovery, so a sustained stream of them can delay new ingress while it lasts.
+
+**Tests.**
+
+- `retriesHoldingTheirPlaceAreAdmittedAheadOfNewIngressInDueOrder`: two heads deferred before HTTP go ahead of earlier ingress, earliest due first, while a dispatched retry from the same batch joins behind it.
+- `wokenTenantSuccessorIsAdmittedAheadOfNewIngress`: a resumed head, and then the parked follower it wakes, are admitted before ingress that arrived while they waited.
+- `wakeupForAFollowerStillSendingJoinsBehindEarlierIngress`: a follower woken while it owns its send lane is admitted after earlier ingress.
+- `wakeupForAFollowerWithACopyStillPendingJoinsBehindEarlierWork`: the same with the duplicate still in pending.
+- `wakeupForAFollowerWithACopyInAdmissionJoinsBehindEarlierWork`: a follower woken while a duplicate copy is mid-admission gets a back copy.
+- `aSecondPublicationOfAFrontReadmissionJoinsBehindEarlierWork`: a deferred follower woken by its predecessor and then promoted by the retry scheduler gets two copies, both behind earlier ingress.
+- `rejectedRetryPromotionLeavesTheBatchScheduled` and `partiallyRejectedRetryPromotionHandsEachRetryOffOnce`: with `RPUSH` or `LPUSH` denied, each retry is handed off at most once and the rest stay scheduled.
+- `reroutedDeliveriesKeepTheirAdmissionOrder`: two retargets keep their order on the new subscription.
+- `recoveredFollowerIsParkedOnceAndAQuarantinedHeadReleasesIt` (a legacy-only follower) keeps its original expectation: earlier ingress goes first.
+- The #203 ACL tests deny `LPUSH`, which again publishes the rewake.
+- Mocked `DeliveryQueueRepositoryTest` stubs are unchanged: the shared function names its keys directly.
+
+**Result.** Same machine, randomized run with default fault rates, final rule:
+
+- **Seed 20261201** (two runs): the largest gap in the first 30 s fell from 28.7 s to 5.1–5.2 s, and total drain time from 133 s to 123–139 s.
+- **Seed 3** (three runs): the largest first-30-second gap fell from 21.8 s to 5.0–5.1 s in two runs. One run, which also drained slowest, had 14.4 s. Total drain time went from 131 s to 114–134 s.
+- **Remaining gaps:** usually one or two overlapping 5 s deferral windows (`recovery-idle-ms=5000`). Drain time varies by about 20 s between identical runs on this machine, so this change claims no drain-time improvement.
+
+`mvn -B verify -Pintegration-tests`: 777 tests, coverage checks met.
+
 ## 2026-12-01 — Load-test runner for deployment comparisons
 
 `tools/load-test` measured one deployment per Compose invocation and left result collection to the operator. The runner behind the published per-tenant dispatch comparison lived only in the documentation site. It now lives here as `tools/load-test/run-benchmark.sh`, next to the harness it drives, and accepts a local image reference as well as a release, so a checkout can be compared against a published release with the same script.

@@ -369,7 +369,25 @@ public class DeliveryQueueRepository {
             end
             """;
 
-    private static final String REQUEUE_RETRY_BATCH_LUA = """
+    // A readmission may go to the consuming end of pending, ahead of new ingress (#205),
+    // only when it holds its place and is the only copy of the delivery in the admission
+    // pipeline. It holds its place when it has a subscription order entry and no send lane
+    // or send claim: its tenant and subscriptions wait for it, and admission registers no
+    // new positions for it. Being the only copy means nothing else can change that state
+    // before this copy is consumed. The pending scan runs only after every cheap check.
+    static final String FRONT_ELIGIBLE_LUA = """
+            local function front_eligible(id, pending)
+              return redis.call('HEXISTS', 'dispatch:sending:subscriptions', 'order:' .. id) == 1
+                 and redis.call('HEXISTS', 'dispatch:send:members', id) == 0
+                 and redis.call('HEXISTS', 'dispatch:sending:claim_owner', id) == 0
+                 and redis.call('SISMEMBER', 'dispatch:send:readmitting', id) == 0
+                 and not redis.call('ZSCORE', 'dispatch:recovery:staged', id)
+                 and not redis.call('LPOS', 'dispatch:processing', id)
+                 and not redis.call('LPOS', pending, id)
+            end
+            """;
+
+    private static final String REQUEUE_RETRY_BATCH_LUA = FRONT_ELIGIBLE_LUA + """
             local ready = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1],
                                      'LIMIT', 0, ARGV[2])
             local moved = {}
@@ -379,11 +397,33 @@ public class DeliveryQueueRepository {
               -- An owned retry can still be awaiting ack or recovery. Only one
               -- of the scheduler and recovery should return it to pending.
               if redis.call('HEXISTS', KEYS[3], id) == 0 and redis.call('HEXISTS', KEYS[4], id) == 0 then
-                redis.call('SADD', 'dispatch:send:readmitting', id)
-                redis.call('LPUSH', KEYS[2], id)
-                redis.call('ZREM', KEYS[1], id)
                 table.insert(moved, id)
               end
+            end
+            -- A due retry that holds its place and is the only copy in admission goes to
+            -- the consuming end, ahead of new ingress (#205). Every other retry joins
+            -- behind earlier work, as before.
+            local front, back = {}, {}
+            for _, id in ipairs(moved) do
+              if front_eligible(id, KEYS[2]) then
+                table.insert(front, id)
+              else
+                table.insert(back, id)
+              end
+            end
+            -- Hand each retry off completely (mark, publish, unschedule) before the next.
+            -- A rejected write leaves that retry scheduled with its marker, so a later poll
+            -- publishes it once, behind earlier work. Reverse the front so the earliest due
+            -- is admitted first.
+            for i = #front, 1, -1 do
+              redis.call('SADD', 'dispatch:send:readmitting', front[i])
+              redis.call('RPUSH', KEYS[2], front[i])
+              redis.call('ZREM', KEYS[1], front[i])
+            end
+            for _, id in ipairs(back) do
+              redis.call('SADD', 'dispatch:send:readmitting', id)
+              redis.call('LPUSH', KEYS[2], id)
+              redis.call('ZREM', KEYS[1], id)
             end
             return moved
             """;
@@ -416,15 +456,24 @@ public class DeliveryQueueRepository {
 
     // Members store their queue key so terminal, missing, and quarantined records
     // can all advance the tenant head without loading the source event again.
-    static final String ADVANCE_TENANT_HEAD_LUA = """
+    static final String ADVANCE_TENANT_HEAD_LUA = FRONT_ELIGIBLE_LUA + """
             local function advance_head(members, pending, id)
               local queue = redis.call('HGET', members, id)
               if queue and redis.call('LINDEX', queue, 0) == id then
                 local successor = redis.call('LINDEX', queue, 1)
                 if successor then
                   redis.call('LLEN', pending)
+                  -- A parked successor that is the only copy in admission goes ahead of new
+                  -- ingress (#205); a scheduled retry is another copy. A copy dropped while the
+                  -- follower is still sending is replaced by its own RETAIN ack once it parks.
+                  local front = not redis.call('ZSCORE', 'dispatch:retry', successor)
+                     and front_eligible(successor, pending)
                   redis.call('SADD', 'dispatch:send:readmitting', successor)
-                  redis.call('LPUSH', pending, successor)
+                  if front then
+                    redis.call('RPUSH', pending, successor)
+                  else
+                    redis.call('LPUSH', pending, successor)
+                  end
                 end
                 redis.call('LPOP', queue)
                 redis.call('HDEL', members, id)
@@ -455,6 +504,8 @@ public class DeliveryQueueRepository {
               if queue and redis.call('LINDEX', queue, 0) == ARGV[1]
                  and redis.call('SISMEMBER', 'dispatch:send:readmitting', ARGV[1]) == 0
                  and not redis.call('ZSCORE', 'dispatch:retry', ARGV[1]) then
+                -- Behind earlier work: this copy is published before the lane is removed
+                -- later in the script, so it must not take priority over a replay.
                 redis.call('LPUSH', KEYS[5], ARGV[1])
                 redis.call('SADD', 'dispatch:send:readmitting', ARGV[1])
               end
@@ -467,6 +518,8 @@ public class DeliveryQueueRepository {
             if ARGV[3] == 'RELEASE' or ARGV[3] == 'REROUTE' then advance_head(KEYS[4], KEYS[5], ARGV[1]) end
             finish_send(lane, successor, KEYS[6], KEYS[7], ARGV[1], KEYS[8], ARGV[3] == 'RETAIN')
             if ARGV[3] == 'REROUTE' then
+              -- A retarget gives up its positions and takes new ones on admission, so it
+              -- joins behind earlier work to keep admission order among such deliveries.
               redis.call('SADD', 'dispatch:send:readmitting', ARGV[1])
               redis.call('LPUSH', KEYS[5], ARGV[1])
             end
@@ -986,7 +1039,7 @@ public class DeliveryQueueRepository {
     /** Reissue a stale send at the head of its own tenant queue. */
     public long recoverStaleSends(long cutoff) {
         try (Jedis jedis = jedisPool.getResource()) {
-            return (long) jedis.eval(READY_QUEUE_LUA + ORDER_AVAILABLE_LUA + """
+            return (long) jedis.eval(READY_QUEUE_LUA + ORDER_AVAILABLE_LUA + FRONT_ELIGIBLE_LUA + """
                     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
                     if #ids == 0 then return 0 end
                     redis.call('LLEN', KEYS[1])
@@ -1011,8 +1064,14 @@ public class DeliveryQueueRepository {
                         -- created just a timestamp. Restore the missing ingress handoff once.
                         if not redis.call('ZSCORE', KEYS[5], id) and not redis.call('LPOS', KEYS[8], id)
                            and not redis.call('LPOS', KEYS[9], id) then
-                          redis.call('SADD', 'dispatch:send:readmitting', id)
-                          redis.call('LPUSH', KEYS[8], id)
+                          -- A detached resume holds its place; admit it ahead of new ingress
+                          -- unless another readmission is already in flight (#205).
+                          if front_eligible(id, KEYS[8]) then
+                            redis.call('SADD', 'dispatch:send:readmitting', id)
+                            redis.call('RPUSH', KEYS[8], id)
+                          else
+                            redis.call('LPUSH', KEYS[8], id)
+                          end
                           moved = moved + 1
                         end
                         redis.call('ZREM', KEYS[2], id)
