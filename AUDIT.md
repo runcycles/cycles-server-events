@@ -1,5 +1,11 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-02 — Release preparation for 0.1.25.33
+
+This release includes PR #201 (multi-architecture release images), PR #202 (`tools/load-test/run-benchmark.sh`), PR #204 (the #203 dispatch stall fix and the randomized dispatch-order test) and PR #206 (#205, readmissions ahead of new ingress). The Lua changes introduce no new Redis keys or command names, so the namespace grants in OPERATIONS.md are unchanged. An ACL that restricts commands per key needs `HEXISTS` on `dispatch:send:members` and `ZSCORE` on `dispatch:recovery:staged`, which `front_eligible` now reads. The repair script also needs `TYPE` on the staged key and the membership command for its type.
+
+A rolling upgrade preserves first-send order. Codex's static review of `v0.1.25.32..main` found no mixed-version interleaving that reverses tenant or subscription order, duplicates a send, or adds a deadlock: a 0.1.25.33 worker declines front priority when a 0.1.25.32 copy or marker exists. Older workers still publish readmissions behind new ingress. Until the last 0.1.25.32 worker exits, they can also strand a tenant head through #203, because their `RETAIN` ack parks a follower without republishing a dropped wakeup. Heads stranded this way need the repair script. The Maven revision and load-test image default are 0.1.25.33. `run-benchmark.sh` keeps 0.1.25.32 as its comparison baseline, and its note that releases through 0.1.25.32 are amd64-only remains accurate.
+
 ## 2026-12-01 — Readmissions go ahead of new ingress (#205)
 
 **Symptom.** Every `RandomizedDispatchOrderIntegrationTest` run had one fleet-wide gap of 19–39 s starting 1–3 s in, with no delivery succeeding for any tenant. The stall watchdog showed retargeted and retried heads in `dispatch:pending` behind about 357 entries not yet admitted for the first time. Admission ran at roughly 25 per second.
