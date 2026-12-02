@@ -20,7 +20,13 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
-## [Unreleased]
+## [0.1.25.33] — 2026-12-02
+
+Includes PR #201, PR #202, PR #204 and PR #206.
+
+- **Stalled dispatch:** the #203 fix prevents newly stranded tenant heads once every worker runs this version. Older workers can still strand a tenant head until the last one exits. For heads already stranded, run `tools/repair/readmit-stranded-tenant-head.lua` once per affected tenant FIFO (see below).
+- **Rolling upgrade:** a mixed fleet preserves first-send order.
+- **Redis ACL:** there are no new Redis keys or command names. If your ACL restricts commands per key, check the worker can run `HEXISTS` on `dispatch:send:members` and `ZSCORE` on `dispatch:recovery:staged` before rollout.
 
 ### Added
 
