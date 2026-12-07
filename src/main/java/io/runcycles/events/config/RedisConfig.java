@@ -78,17 +78,25 @@ public class RedisConfig {
         config.setMinIdle(5);
         config.setTestOnBorrow(true);
         config.setTestWhileIdle(true);
+        return new JedisPool(config, new HostAndPort(host, port), clientConfig());
+    }
+
+    DefaultJedisClientConfig clientConfig() {
         DefaultJedisClientConfig.Builder client = DefaultJedisClientConfig.builder()
                 .connectionTimeoutMillis(connectTimeoutMs)
                 .socketTimeoutMillis(socketTimeoutMs)
                 // Bound network-blackhole stalls while still allowing BLMOVE to
                 // reach its normal server-side timeout first.
                 .blockingSocketTimeoutMillis(blockingSocketTimeoutMs)
+                // The legacy Jedis/JedisPool API is RESP2-only. Disable RESP3
+                // auto-negotiation explicitly so Jedis 8 does not log a WARN on
+                // every new connection (one per reconnect attempt during outages).
+                .autoNegotiateProtocol(false)
                 .clientName("cycles-server-events");
         if (tlsEnabled) client.sslOptions(SslOptions.defaults());
         if (username != null && !username.isBlank()) client.user(username);
         if (password != null && !password.isBlank()) client.password(password);
-        return new JedisPool(config, new HostAndPort(host, port), client.build());
+        return client.build();
     }
 
     @Bean

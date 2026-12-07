@@ -67,6 +67,16 @@ class RedisConfigTest {
     }
 
     @Test
+    void clientConfigDisablesResp3AutoNegotiationForLegacyJedisApi() {
+        RedisConfig config = validConfig();
+
+        var client = config.clientConfig();
+
+        assertThat(client.isAutoNegotiateProtocol()).isFalse();
+        assertThat(client.getClientName()).isEqualTo("cycles-server-events");
+    }
+
+    @Test
     void invalidRedisPortFailsAtStartup() {
         RedisConfig config = new RedisConfig();
         ReflectionTestUtils.setField(config, "host", "localhost");
