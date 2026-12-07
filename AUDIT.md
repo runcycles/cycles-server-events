@@ -1,5 +1,13 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-07 — Silence the Jedis RESP3 auto-negotiation warning
+
+**Symptom.** While Redis was unreachable (`UnknownHostException: redis`), every reconnect attempt by `DispatchLoop`, `EvidenceWorker` and `DispatcherEventOutboxPublisher` logged two WARN lines. One was the real connection failure. The other was Jedis saying it "does not support RESP3 protocol auto-negotiation", so the noise doubled during an outage. The warning also appears once per new pooled connection in normal operation.
+
+**Cause.** Since Jedis 7/8, `DefaultJedisClientConfig` enables protocol auto-negotiation by default. The legacy `Jedis`/`JedisPool` API cannot use RESP3, so it turns negotiation off and logs a WARN each time it creates a connection.
+
+**Fix.** `RedisConfig.clientConfig()` sets `autoNegotiateProtocol(false)`. The wire protocol stays RESP2, the same as before, so no commands or Lua scripts change. `RedisConfigTest.clientConfigDisablesResp3AutoNegotiationForLegacyJedisApi` checks the setting.
+
 ## 2026-12-02 — Release preparation for 0.1.25.33
 
 This release includes PR #201 (multi-architecture release images), PR #202 (`tools/load-test/run-benchmark.sh`), PR #204 (the #203 dispatch stall fix and the randomized dispatch-order test) and PR #206 (#205, readmissions ahead of new ingress). The Lua changes introduce no new Redis keys or command names, so the namespace grants in OPERATIONS.md are unchanged. An ACL that restricts commands per key needs `HEXISTS` on `dispatch:send:members` and `ZSCORE` on `dispatch:recovery:staged`, which `front_eligible` now reads. The repair script also needs `TYPE` on the staged key and the membership command for its type.
