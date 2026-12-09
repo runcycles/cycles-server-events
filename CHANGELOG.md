@@ -20,6 +20,10 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.34] — 2026-12-09
+
+- The worker no longer logs a Jedis `RESP3 protocol auto-negotiation` WARN on every Redis connection attempt, which flooded the log while Redis was unreachable. The client now disables auto-negotiation; the wire protocol stays RESP2, so no commands or Lua scripts change. (#210)
+
 ## [0.1.25.33] — 2026-12-02
 
 Includes PR #201, PR #202, PR #204 and PR #206.

@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-09 — Release preparation for 0.1.25.34
+
+The Maven revision, `CLAUDE.md` and the load-test image default are aligned at 0.1.25.34. The release carries #210 (RESP3 warning, below) and no other code change.
+
 ## 2026-12-07 — Silence the Jedis RESP3 auto-negotiation warning
 
 **Symptom.** While Redis was unreachable (`UnknownHostException: redis`), every reconnect attempt by `DispatchLoop`, `EvidenceWorker` and `DispatcherEventOutboxPublisher` logged two WARN lines. One was the real connection failure. The other was Jedis saying it "does not support RESP3 protocol auto-negotiation", so the noise doubled during an outage. The warning also appears once per new pooled connection in normal operation.
