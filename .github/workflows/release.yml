@@ -105,14 +105,14 @@ jobs:
 
       - name: Upload Trivy SARIF to Security tab (amd64)
         if: always() && hashFiles('trivy-results-amd64.sarif') != ''
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: 'trivy-results-amd64.sarif'
           category: trivy-container
 
       - name: Upload Trivy SARIF to Security tab (arm64)
         if: always() && hashFiles('trivy-results-arm64.sarif') != ''
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: 'trivy-results-arm64.sarif'
           category: trivy-container-arm64
