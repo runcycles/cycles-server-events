@@ -1,5 +1,11 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-27 — Spring Boot 4.0.11 security update (no version bump)
+
+**Problem.** The `tomcat.version` override held Tomcat at 11.0.27, covered by GHSA-hjgg-fgrg-v37h (critical, CVE-2026-118028, `RewriteValve`). Dependabot did not report it. This service does not use `RewriteValve`, so no exposure was found. The Boot advisory fixed in the same line (GHSA-qrf8-rpgm-gx6r) does not apply here, because the service has no Spring Security dependency.
+
+**Change.** The parent moves from Boot 4.0.8 to 4.0.11, which manages Spring Framework 7.0.12, Tomcat 11.0.30 and the Jackson 2.21.9 / 3.1.9 BOMs. The `tomcat.version`, `jackson-2-bom.version` and `jackson-bom.version` overrides are removed because they would now hold those libraries below Boot's versions. No application code or YAML contract changes. This matches cycles-server #317.
+
 ## 2026-12-09 — Release preparation for 0.1.25.34
 
 The Maven revision, `CLAUDE.md` and the load-test image default are aligned at 0.1.25.34. The release carries #210 (RESP3 warning, below) and no other code change.
@@ -1006,7 +1012,7 @@ Initial Redis-driven dispatcher implementation: dispatch loop, delivery handler,
 
 **Specs:** `cycles-governance-admin-v0.1.25.yaml` (OpenAPI 3.1.0) is the event/webhook authority; `cycles-evidence-v0.2.yaml` is the evidence envelope, nested mirror, and signer-authority reference. Both are authoritative in `cycles-protocol`. The evidence schema is bundled for deterministic runtime validation while its compatible wire discriminator remains `cycles-evidence/v0.1`.
 
-**Service:** Spring Boot 4.0.8 / Java 21 / Jedis 8.0.2 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.9, Tomcat 11.0.27, Jackson 2.21.7 / 3.1.7.
+**Service:** Spring Boot 4.0.11 / Java 21 / Jedis 8.0.2 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.12, Tomcat 11.0.30, Jackson 2.21.9 / 3.1.9.
 
 **Downstream docs:**
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes for consumers (Keep-a-Changelog format)
@@ -1022,7 +1028,7 @@ Initial Redis-driven dispatcher implementation: dispatch loop, delivery handler,
 | Service | cycles-server-events |
 | Version | 0.1.25.25 |
 | Java | 21 |
-| Spring Boot | 4.0.8 |
+| Spring Boot | 4.0.11 |
 | Spec Authority | [cycles-governance-admin-v0.1.25.yaml](https://github.com/runcycles/cycles-protocol/blob/main/cycles-governance-admin-v0.1.25.yaml) and [cycles-evidence-v0.2.yaml](https://github.com/runcycles/cycles-protocol/blob/main/cycles-evidence-v0.2.yaml) |
 
 ## Current Assessment
@@ -1163,16 +1169,16 @@ here, avoiding stale hand-maintained counts.
 
 | Dependency | Version | Purpose |
 |------------|---------|---------|
-| spring-boot-starter-webmvc | 4.0.8 | Embedded worker/management web server |
-| spring-boot-starter-actuator | 4.0.8 | Health + metrics |
-| spring-boot-jackson2 | 4.0.8 | Existing Jackson 2 serialization compatibility |
+| spring-boot-starter-webmvc | 4.0.11 | Embedded worker/management web server |
+| spring-boot-starter-actuator | 4.0.11 | Health + metrics |
+| spring-boot-jackson2 | 4.0.11 | Existing Jackson 2 serialization compatibility |
 | jedis | 8.0.2 | Redis client |
 | jackson-datatype-jsr310 | (parent) | Java time serialization |
 | jackson-dataformat-yaml | (parent) | Bundled OpenAPI schema parsing |
 | json-schema-validator | 2.0.8 | JSON Schema 2020-12 evidence conformance |
 | java-json-canonicalization | 1.1 | RFC 8785 canonical evidence bytes |
 | lombok | (parent) | Compile-time only |
-| spring-boot-starter-test | 4.0.8 | Test framework |
+| spring-boot-starter-test | 4.0.11 | Test framework |
 | testcontainers | 2.0.5 | Integration test Redis |
 | micrometer-registry-prometheus | (parent) | Prometheus metrics endpoint |
 | jacoco | 0.8.15 | Coverage enforcement |

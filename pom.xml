@@ -7,7 +7,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.0.8</version>
+        <version>4.0.11</version>
         <relativePath/>
     </parent>
 
@@ -20,12 +20,10 @@
     <properties>
         <revision>0.1.25.34</revision>
         <java.version>21</java.version>
-        <!-- Boot 4.0.8 supplies the Spring MVC fixes in Spring 7.0.9.
-             Keep both Jackson generations and embedded Tomcat on patched
-             releases while preserving Jackson 2 event/evidence serialization. -->
-        <jackson-2-bom.version>2.21.7</jackson-2-bom.version>
-        <jackson-bom.version>3.1.7</jackson-bom.version>
-        <tomcat.version>11.0.27</tomcat.version>
+        <!-- Boot 4.0.11 manages Spring 7.0.12, Tomcat 11.0.30, and the
+             Jackson 2.21.9 / 3.1.9 BOMs. Do not pin these below Boot's
+             versions; the earlier pins went stale.
+             Jackson 2 is retained for event/evidence serialization. -->
         <jedis.version>8.1.0</jedis.version>
         <json-schema-validator.version>2.0.8</json-schema-validator.version>
     </properties>
