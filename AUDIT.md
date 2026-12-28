@@ -1,5 +1,9 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-28 — Release preparation for 0.1.25.35
+
+The Maven revision, `CLAUDE.md` and the load-test image default are aligned at 0.1.25.35. The release carries #216 (Spring Boot 4.0.11, below) and no other runtime change.
+
 ## 2026-12-27 — Spring Boot 4.0.11 security update (no version bump)
 
 **Problem.** The `tomcat.version` override held Tomcat at 11.0.27, covered by GHSA-hjgg-fgrg-v37h (critical, CVE-2026-118028, `RewriteValve`). Dependabot did not report it. This service does not use `RewriteValve`, so no exposure was found. The Boot advisory fixed in the same line (GHSA-qrf8-rpgm-gx6r) does not apply here, because the service has no Spring Security dependency.
