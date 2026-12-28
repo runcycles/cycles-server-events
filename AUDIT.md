@@ -1044,13 +1044,13 @@ security, atomicity, coverage, and multi-replica coordination gaps found in the
 2026-07-15 review are closed and verified. The remaining half-point is
 architectural rather than a correctness blocker for this release:
 
-- each tenant has at most one eligible send across the fleet, so one tenant's
-  deliveries gain no throughput from extra replicas, and a target that consumes
-  the default 30-second timeout limits that tenant to roughly two webhook
-  deliveries/minute. Other tenants are not blocked: the global dispatch lease
-  covers only admission into tenant queues and is released before the HTTP send,
-  and each replica sends for up to `DISPATCH_SEND_CONCURRENCY` (default 4)
-  tenants at once;
+- sends are serialized per tenant and per subscription across the fleet: a
+  delivery is eligible only when it heads both queues. Extra replicas therefore
+  add no throughput within one tenant or one shared subscription, and a target
+  that consumes the default 30-second timeout limits that queue to roughly two
+  webhook deliveries/minute. Unrelated tenants and subscriptions proceed in
+  parallel, up to `DISPATCH_SEND_CONCURRENCY` (default 4) sends per replica. The
+  global dispatch lease serializes admission only, not sends;
 - delayed retry completion can still occur after a later event under
   at-least-once exponential backoff;
 - the Jedis 7 `JedisPool` compatibility API is deprecated, though supported;
