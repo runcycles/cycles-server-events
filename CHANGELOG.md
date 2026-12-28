@@ -20,6 +20,11 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.35] — 2026-12-28
+
+- **Security:** Spring Boot 4.0.8 → 4.0.11, with Tomcat 11.0.27 → 11.0.30. This picks up the fix for CVE-2026-118028 (Tomcat `RewriteValve`), which the worker does not use. No configuration, webhook format or Redis change. (#216)
+- Internal: updated the CodeQL and Claude Code GitHub Actions used by the repository workflows. (#212, #213, #214, #215)
+
 ## [0.1.25.34] — 2026-12-09
 
 - The worker no longer logs a Jedis `RESP3 protocol auto-negotiation` WARN on every Redis connection attempt, which flooded the log while Redis was unreachable. The client now disables auto-negotiation; the wire protocol stays RESP2, so no commands or Lua scripts change. (#210)

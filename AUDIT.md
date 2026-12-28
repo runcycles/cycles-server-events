@@ -1,5 +1,11 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-28 — Release preparation for 0.1.25.35
+
+The Maven revision, `CLAUDE.md` and the load-test image default are aligned at 0.1.25.35. The release carries #216 (Spring Boot 4.0.11, below) and no other runtime change.
+
+Stale facts in this file are corrected: the service version, the Jedis (8.1.0) and JaCoCo (0.8.16) versions, and the Current Assessment bullet that still described one fleet-wide send lane.
+
 ## 2026-12-27 — Spring Boot 4.0.11 security update (no version bump)
 
 **Problem.** The `tomcat.version` override held Tomcat at 11.0.27, covered by GHSA-hjgg-fgrg-v37h (critical, CVE-2026-118028, `RewriteValve`). Dependabot did not report it. This service does not use `RewriteValve`, so no exposure was found. The Boot advisory fixed in the same line (GHSA-qrf8-rpgm-gx6r) does not apply here, because the service has no Spring Security dependency.
@@ -1012,7 +1018,7 @@ Initial Redis-driven dispatcher implementation: dispatch loop, delivery handler,
 
 **Specs:** `cycles-governance-admin-v0.1.25.yaml` (OpenAPI 3.1.0) is the event/webhook authority; `cycles-evidence-v0.2.yaml` is the evidence envelope, nested mirror, and signer-authority reference. Both are authoritative in `cycles-protocol`. The evidence schema is bundled for deterministic runtime validation while its compatible wire discriminator remains `cycles-evidence/v0.1`.
 
-**Service:** Spring Boot 4.0.11 / Java 21 / Jedis 8.0.2 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.12, Tomcat 11.0.30, Jackson 2.21.9 / 3.1.9.
+**Service:** Spring Boot 4.0.11 / Java 21 / Jedis 8.1.0 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.12, Tomcat 11.0.30, Jackson 2.21.9 / 3.1.9.
 
 **Downstream docs:**
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes for consumers (Keep-a-Changelog format)
@@ -1026,7 +1032,7 @@ Initial Redis-driven dispatcher implementation: dispatch loop, delivery handler,
 | Field | Value |
 |-------|-------|
 | Service | cycles-server-events |
-| Version | 0.1.25.25 |
+| Version | 0.1.25.35 |
 | Java | 21 |
 | Spring Boot | 4.0.11 |
 | Spec Authority | [cycles-governance-admin-v0.1.25.yaml](https://github.com/runcycles/cycles-protocol/blob/main/cycles-governance-admin-v0.1.25.yaml) and [cycles-evidence-v0.2.yaml](https://github.com/runcycles/cycles-protocol/blob/main/cycles-evidence-v0.2.yaml) |
@@ -1038,11 +1044,13 @@ security, atomicity, coverage, and multi-replica coordination gaps found in the
 2026-07-15 review are closed and verified. The remaining half-point is
 architectural rather than a correctness blocker for this release:
 
-- the global dispatch lease preserves exactly one claim/send lane across the
-  fleet. This is an explicit ordering-over-throughput sign-off: replicas provide
-  failover but add no delivery throughput, and a target consuming the default
-  30-second timeout limits the fleet to roughly two webhook deliveries/minute.
-  Per-subscription or tenant-partitioned leases are the preferred future design;
+- sends are serialized per tenant and per subscription across the fleet: a
+  delivery is eligible only when it heads both queues. Extra replicas therefore
+  add no throughput within one tenant or one shared subscription, and a target
+  that consumes the default 30-second timeout limits that queue to roughly two
+  webhook deliveries/minute. Unrelated tenants and subscriptions proceed in
+  parallel, up to `DISPATCH_SEND_CONCURRENCY` (default 4) sends per replica. The
+  global dispatch lease serializes admission only, not sends;
 - delayed retry completion can still occur after a later event under
   at-least-once exponential backoff;
 - the Jedis 7 `JedisPool` compatibility API is deprecated, though supported;
@@ -1172,7 +1180,7 @@ here, avoiding stale hand-maintained counts.
 | spring-boot-starter-webmvc | 4.0.11 | Embedded worker/management web server |
 | spring-boot-starter-actuator | 4.0.11 | Health + metrics |
 | spring-boot-jackson2 | 4.0.11 | Existing Jackson 2 serialization compatibility |
-| jedis | 8.0.2 | Redis client |
+| jedis | 8.1.0 | Redis client |
 | jackson-datatype-jsr310 | (parent) | Java time serialization |
 | jackson-dataformat-yaml | (parent) | Bundled OpenAPI schema parsing |
 | json-schema-validator | 2.0.8 | JSON Schema 2020-12 evidence conformance |
@@ -1181,7 +1189,7 @@ here, avoiding stale hand-maintained counts.
 | spring-boot-starter-test | 4.0.11 | Test framework |
 | testcontainers | 2.0.5 | Integration test Redis |
 | micrometer-registry-prometheus | (parent) | Prometheus metrics endpoint |
-| jacoco | 0.8.15 | Coverage enforcement |
+| jacoco | 0.8.16 | Coverage enforcement |
 
 ## Resilience Patterns
 

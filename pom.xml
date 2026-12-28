@@ -18,7 +18,7 @@
     <description>Event delivery service for the Cycles ecosystem</description>
 
     <properties>
-        <revision>0.1.25.34</revision>
+        <revision>0.1.25.35</revision>
         <java.version>21</java.version>
         <!-- Boot 4.0.11 manages Spring 7.0.12, Tomcat 11.0.30, and the
              Jackson 2.21.9 / 3.1.9 BOMs. Do not pin these below Boot's
