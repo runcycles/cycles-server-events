@@ -1,5 +1,15 @@
 # Cycles Protocol v0.1.25 — Events Server Implementation Audit
 
+## 2026-12-30 — Jackson 2.21.10 / 3.1.10 security update (no version bump)
+
+**Problem.** Spring Boot 4.0.11 manages Jackson 2.21.9 and 3.1.9. Both are affected by CVE-2026-142547 (`jackson-core`: property names built to collide use excessive CPU when JSON is parsed from bytes) and by CVE-2026-142546, CVE-2026-150521 and GHSA-268j-6pjg-73vh (`jackson-databind`: polymorphic types). The published CVEs are rated medium. Dependabot did not report them.
+
+**Exposure.** The worker has no application API. It parses JSON from Redis as strings, and the affected `jackson-core` code handles only byte input, so no exposure to CVE-2026-142547 was found. No type here uses `@JsonTypeInfo` or default typing, so no exposure to the three `jackson-databind` issues was found. The update keeps the worker on the same Jackson versions as the runtime and admin servers.
+
+**Change.** `jackson-2-bom.version` is 2.21.10 and `jackson-bom.version` is 3.1.10. #216 removed such overrides because they had fallen below Boot's versions, so the comment in `pom.xml` says when to remove these: once Boot manages Jackson releases with the fixes. The newest releases of each Boot 4 line (4.0.11, 4.1.4 and 4.2.1) do not yet. No application code or YAML contract changes.
+
+**Verification.** The full suite passes, including the real-Redis integration tests, and the coverage gate is met. The packaged service contains only Jackson 2.21.10 and 3.1.10. This matches the same change in cycles-server and cycles-server-admin.
+
 ## 2026-12-28 — Release preparation for 0.1.25.35
 
 The Maven revision, `CLAUDE.md` and the load-test image default are aligned at 0.1.25.35. The release carries #216 (Spring Boot 4.0.11, below) and no other runtime change.
@@ -1018,7 +1028,7 @@ Initial Redis-driven dispatcher implementation: dispatch loop, delivery handler,
 
 **Specs:** `cycles-governance-admin-v0.1.25.yaml` (OpenAPI 3.1.0) is the event/webhook authority; `cycles-evidence-v0.2.yaml` is the evidence envelope, nested mirror, and signer-authority reference. Both are authoritative in `cycles-protocol`. The evidence schema is bundled for deterministic runtime validation while its compatible wire discriminator remains `cycles-evidence/v0.1`.
 
-**Service:** Spring Boot 4.0.11 / Java 21 / Jedis 8.1.0 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.12, Tomcat 11.0.30, Jackson 2.21.9 / 3.1.9.
+**Service:** Spring Boot 4.0.11 / Java 21 / Jedis 8.1.0 / Micrometer Prometheus registry. Redis-driven webhook dispatcher and evidence signer (no application API surface of its own). Spring Framework 7.0.12, Tomcat 11.0.30, Jackson 2.21.10 / 3.1.10.
 
 **Downstream docs:**
 - [`CHANGELOG.md`](CHANGELOG.md) — release notes for consumers (Keep-a-Changelog format)
