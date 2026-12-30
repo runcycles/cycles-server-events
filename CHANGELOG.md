@@ -20,6 +20,10 @@ require a minor bump. Additive fields (new optional event-payload fields, new
 enum values, new optional subscription fields) are **not** considered
 breaking.
 
+## [0.1.25.36] — 2026-12-30
+
+- **Security:** Jackson 2.21.9 → 2.21.10 and 3.1.9 → 3.1.10. This fixes CVE-2026-142547: request bodies with specially built property names could use excessive CPU. We recommend upgrading soon. The update also fixes CVE-2026-142546, CVE-2026-150521 and GHSA-268j-6pjg-73vh, which concern polymorphic types; the worker does not use them. Keep the management port (`9980`) private, as the production Compose files do. No configuration, webhook format or Redis change. (#218)
+
 ## [0.1.25.35] — 2026-12-28
 
 - **Security:** Spring Boot 4.0.8 → 4.0.11, with Tomcat 11.0.27 → 11.0.30. This picks up the fix for CVE-2026-118028 (Tomcat `RewriteValve`), which the worker does not use. No configuration, webhook format or Redis change. (#216)
